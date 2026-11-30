@@ -54,5 +54,32 @@ const count=(function runTests(api){
  // 28,000 is an exact multiple of 7; stop occurs once.
  const screen={samples:ride.filter(r=>!(r[1]>12000&&r[1]<12080)&&!(r[1]>22000&&r[1]<22085)),timer:timestamp-967,elapsed:timestamp,events,distance:31960};
  const screen5=api.analyze(screen,5),screen20=api.analyze(screen,20);test(screen5.rows.length===7&&screen20.rows.length===2,"31.96 km split shape");test(screen5.rows.every(r=>near(r.speed,25.2))&&screen20.rows.every(r=>near(r.speed,25.2)),"screenshot-shaped gaps no blank averages");test(near(screen5.overall.stopped,967)&&near(screen5.overall.seconds,timestamp-967),"16:07 only in overview");
+
+ // Stage 02-A: distinguish missing timer metadata from contradictory timer metadata.
+ const fallbackRaw={...stop,timer:null,events:[]};
+ const fallback=api.analyze(fallbackRaw,5);
+ test(fallback.movingBasis==="sample-estimate"&&!fallback.reliableTimer,"fallback provenance");
+ test(near(fallback.overall.seconds,1200)&&near(fallback.overall.speed,36),"fallback excludes observed stop");
+ test(fallback.overall.estimated&&fallback.rows.every(r=>r.estimated),"all fallback moving estimates labelled");
+ test(fallback.overall.timer===null&&fallback.overall.stopped===null&&fallback.overall.np===null,"no invented timer, stop total or NP");
+ test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("≈"),"fallback estimate shown in UI");
+ test(api.analyze({...fallbackRaw,timer:1100},5).overall.seconds===null,"contradictory timer still rejected");
+ test(api.analyze({...fallbackRaw,elapsed:1400},5).overall.seconds===null,"unobserved activity edges rejected");
+ test(api.analyze({...fallbackRaw,distance:11000},5).overall.seconds===null,"fallback still rejects session distance mismatch");
+ const absentSpeed={...raw,timer:null,events:[],samples:raw.samples.map(x=>[x[0],x[1],null,...x.slice(3)])};
+ test(near(api.analyze(absentSpeed,5).overall.seconds,3600),"dense distance-only fallback");
+ const sparseFallback={...absentSpeed,samples:absentSpeed.samples.filter(r=>r[0]<300||r[0]>700)};
+ test(api.analyze(sparseFallback,5).rows[0].seconds===null,"fallback does not hide major ambiguous gap");
+ const low={samples:Array.from({length:1201},(_,t)=>[t,t*.15,.15,100,60,110,20]),timer:1200,elapsed:1200,events:[{t:0,action:"start"},{t:1200,action:"stop"}],distance:180};
+ const slow=api.analyze(low,5);
+ test(near(slow.overall.seconds,1200)&&near(slow.overall.end,.18)&&slow.overall.estimated,"corroborated very slow pedalling retained");
+ const driftOnly={...low,samples:low.samples.map(x=>[...x.slice(0,4),0,...x.slice(5)])};
+ test(api.analyze(driftOnly,5)===null,"slow drift without pedalling not promoted");
+ const contradictorySlow={...low,samples:low.samples.map(x=>[x[0],x[1],.49,...x.slice(3)])};
+ test(api.analyze(contradictorySlow,5)===null,"slow sensor/distance disagreement not promoted");
+ for(const k of [5,10,20,30]){
+  const result=api.analyze(fallbackRaw,k);
+  test(near(result.rows.reduce((sum,r)=>sum+r.seconds,0),1200)&&result.checks.time&&result.checks.distance,"fallback conservation "+k);
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

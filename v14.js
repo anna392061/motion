@@ -55,7 +55,7 @@ const activityBeforeV14=activityOverlay;
 activityOverlay=function(){let html=activityBeforeV14();const a=state.manual.find(x=>x.id===state.activityID);if(!a)return html;let extras='';
 if(a.type==='run')extras+=shoePickerForActivity(a);
 if(a.type==='run'&&a.paceSeries?.length>1)extras+=motionPaceGraph(a.paceSeries);
-if(a.type==='cycle'&&a.speedSeries?.length>1)extras+=(window.MOTIONCycling?MOTIONCycling.rawChart:graphSVG)(a.speedSeries.map(p=>[p[0],p[1]*3.6]),'SPEED · 速度','km/h','#c57741');
+if(a.type==='cycle'){const speedPoints=window.MOTIONCycling?MOTIONCycling.speedChartSeries(a):a.speedSeries;if(speedPoints?.length>1)extras+=(window.MOTIONCycling?MOTIONCycling.rawChart:graphSVG)(speedPoints.map(p=>[p[0],p[1]*3.6]),'SPEED · 速度','km/h','#c57741');}
 if(a.cadenceSeries?.length>1&&(a.type==='run'||a.type==='cycle')){
   // FIT / Intervals cadence can be strides/min or steps/min; normalize for display.
   // Conversion is display-only; never modify stored cadenceSeries or backups.

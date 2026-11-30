@@ -178,5 +178,26 @@ const count=(function runTests(api){
  test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])}}).find(x=>x[0]==="平均功率")[1]==="≈100 W","summary partial sensor coverage labelled");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...pause,elapsed:1000}}).some(x=>x[0]==="记录跨度（设备总耗时冲突）"),"elapsed conflict summary labelled");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,timer:3400}}).some(x=>x[0]==="设备计时（冲突）"),"timer conflict summary labelled");
+
+ // Stage 02-E: long rides, immutable backups and repeated display paths.
+ for(const n of [7200,28800,43200]){
+  const large={samples:Array.from({length:n+1},(_,i)=>[i,i*7,7,120,85,130,20]),timer:n,elapsed:n,distance:n*7,events:[{t:0,action:"start"},{t:n,action:"stop"}]};
+  const stream=api.buildActivityStream(large);
+  test(stream.intervals.length===n&&stream.rawSpeed.length<=381,"bounded chart and long ride "+n);
+  for(const k of [5,10,20,30]){
+   const r=api.analyzeStream(stream,k);
+   test(near(r.overall.seconds,n)&&near(r.overall.speed,25.2)&&r.checks.elapsedConserved&&r.checks.timerConserved,"long ride conservation "+n+"/"+k);
+  }
+ }
+ const backupRecord={id:"synthetic",type:"cycle",date:"2026-01-01",minutes:20,title:"Original",notes:"Keep",cyclingRaw:{...pause,version:2,fitBase64:"AQID"},shoeId:"keep"};
+ const encoded=JSON.stringify({format:"motion-backup-v1",activities:[backupRecord]});
+ const restored=JSON.parse(encoded).activities[0];
+ test(JSON.stringify(api.results(restored,5))===JSON.stringify(api.results(backupRecord,5)),"JSON roundtrip preserves analysis");
+ api.renderSplits(restored);api.summaryFields(restored);api.renderSplits(restored);
+ test(JSON.stringify(restored)===JSON.stringify(backupRecord),"display does not modify source or archive");
+ const exposed=api.results(restored,5);exposed.rows[0].speed=999;
+ test(!api.renderSplits(restored).includes(">999.0<"),"public analysis cannot poison display cache");
+ api.clearActivityStream();test(api.summaryFields(restored).find(x=>x[0]==="移动时间")[1]==="20:00","reopen after cache release");
+ test(api.needsRefresh({type:"run",sourceKey:"garmin:12"})===false,"running untouched by cycling migration");
  return count;
 })(api);console.log(count+' cycling assertions passed');

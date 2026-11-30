@@ -174,5 +174,9 @@ const count=(function runTests(api){
  test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("含估算值"),"estimate visible in existing helper");
  test(!api.renderSplits({type:"cycle",cyclingRaw:raw}).includes("数据质量："),"clean results no extra status");
  test(api.summaryFields({type:"cycle",cyclingRaw:fallbackRaw,minutes:20}).some(x=>x[0]==="历史记录时长"),"unknown timer not mislabeled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:estimated?fallbackRaw:raw}).find(x=>x[0]==="移动时间")[1].startsWith("≈"),"summary estimated movement labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])}}).find(x=>x[0]==="平均功率")[1]==="≈100 W","summary partial sensor coverage labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...pause,elapsed:1000}}).some(x=>x[0]==="记录跨度（设备总耗时冲突）"),"elapsed conflict summary labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,timer:3400}}).some(x=>x[0]==="设备计时（冲突）"),"timer conflict summary labelled");
  return count;
 })(api);console.log(count+' cycling assertions passed');

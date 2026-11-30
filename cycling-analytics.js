@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12 dev stage 02-A; independent of running */
+/* MOTION. cycling analytics — v1.4.12 dev stage 02-B; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
@@ -53,8 +53,10 @@ function finish(b,allowNP){
  const cadence=b.cadenceKnown/b.seconds>=MIN_COVERAGE&&b.cadenceTime>0?b.cadenceSum/b.cadenceTime:null;
  return {start:b.start,end:b.end,seconds:b.seconds,speed:b.seconds>0?(b.end-b.start)*3600/b.seconds:null,power:avg(b.powerSum,b.powerTime,b.seconds),np:allowNP?normalized(b):null,cadence,hr:avg(b.hrSum,b.hrTime,b.seconds),gain:b.gainCount?b.gain:null};
 }
-function analyze(raw,km){
- if(!raw||!DISTANCES.includes(km))return null;
+// Build a transient, device-independent analysis stream once per activity.
+// Distances are km; all time values are seconds; source samples are not modified.
+function buildActivityStream(raw){
+ if(!raw)return null;
  const rows=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[1])).sort((a,b)=>a[0]-b[0]);
  if(rows.length<2)return null;
  const first=rows[0],last=rows.at(-1),recordElapsed=last[0]-first[0],rawDistance=(last[1]-first[1])/1000;
@@ -76,7 +78,7 @@ function analyze(raw,km){
   }
   if(active)live+=b[0]-cursor;
   const paused=Math.max(0,dt-live);activeTime+=live;pausedTime+=paused;
-  if(live<=1e-8){excludedDistance+=meters;breakBefore=true;anchor=null;continue}
+  if(live<=1e-8){excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"paused",moving:0,live:0,paused,stationary:0,uncertainty:0});breakBefore=true;anchor=null;continue}
   const speeds=[a[2],b[2]].filter(v=>finite(v)&&v>=0&&v<=45);
   const bothMoving=speeds.length===2&&speeds.every(v=>v>.5);
   const stoppedEvidence=!bothMoving&&(!speeds.length||speeds.some(v=>v<=.5));
@@ -86,7 +88,7 @@ function analyze(raw,km){
   // never promote distance drift alone to movement.
   const slowPedalling=paused<=1e-7&&dt<=MAX_GAP&&meters>.01&&speeds.length===2&&speeds.every(v=>v>.05&&v<=.5)&&[a[4],b[4]].every(c=>finite(c)&&c>0&&c<=300)&&meters/live>=Math.min(...speeds)*.5&&meters/live<=Math.max(...speeds)*2;
   const stationary=meters<=.01&&!bothMoving||meters/live<=.2&&stoppedEvidence&&!slowPedalling;
-  if(stationary){stationaryTime+=live;excludedDistance+=meters;breakBefore=true;anchor=null;continue}
+  if(stationary){stationaryTime+=live;excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"stationary",moving:0,live,paused,stationary:live,uncertainty:0});breakBefore=true;anchor=null;continue}
   const implied=meters/live;
   let moving=live,estimated=slowPedalling,unknown=false;
   if(meters<=.01){
@@ -115,15 +117,53 @@ function analyze(raw,km){
   }
   if(!finite(anchor)||unknown||paused>1e-7||dt>MAX_GAP)anchor=alt[i];
   const start=moveDistance;moveDistance+=meters/1000;
-  intervals.push({start,end:moveDistance,moving,live,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse:unknown||paused>1e-7||dt>2,breakBefore:breakBefore||paused>1e-7||unknown});
+  intervals.push({t0:a[0],t1:b[0],start,end:moveDistance,rawMeters:meters,state:unknown?"uncertain":paused>1e-7||unresolved>0?"mixed":estimated?"estimated":"moving",moving,live,paused,stationary:0,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse:unknown||paused>1e-7||dt>2,breakBefore:breakBefore||paused>1e-7||unknown});
   breakBefore=unknown||paused>1e-7;
  }
  if(negativeDistance||moveDistance<=0)return null;
  const total=moveDistance;
+ const timerKnown=events.length>0||finite(raw.timer)&&Math.abs(raw.timer-recordElapsed)<=2;
+ const timerMismatch=finite(raw.timer)&&Math.abs(activeTime-raw.timer)>Math.max(3,raw.timer*.01);
+ const reliableTimer=timerKnown&&!timerMismatch;
+ const sessionDistance=finite(raw.distance)?raw.distance/1000:null;
+ const distanceMismatch=finite(sessionDistance)&&Math.abs(rawDistance-sessionDistance)>Math.max(.05,sessionDistance*.005);
+ const edgeElapsed=finite(raw.elapsed)&&raw.elapsed>=recordElapsed-2?Math.max(recordElapsed,raw.elapsed):recordElapsed;
+ const unobserved=Math.max(0,edgeElapsed-recordElapsed);
+ // Missing timer metadata is not the same as contradictory metadata. Permit
+ // explicitly estimated movement from the recorded samples only, with the same
+ // distance and uncertainty checks. Do not invent device timer or pause totals.
+ const sampleFallback=!events.length&&!finite(raw.timer)&&unobserved<=3;
+ // Raw speed chart keeps its original elapsed-time axis and observed zero speeds.
+ // Bound the derived chart to the same sampling density as the existing UI.
+ const speedSamples=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[2])).map(r=>[r[0],r[2]]);
+ const stride=Math.max(1,Math.ceil(speedSamples.length/380));
+ const rawSpeed=speedSamples.filter((_,i)=>i%stride===0||i===speedSamples.length-1);
+ return {schemaVersion:1,intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer:finite(raw.timer)?raw.timer:null,rawSpeed};
+}
+// Only the activity currently being viewed is cached in memory. Raw objects are
+// replaced on import/refresh; openActivity also explicitly clears this cache.
+let streamCache=null;
+function clearActivityStream(){streamCache=null}
+function activityStream(raw){
+ if(!raw){clearActivityStream();return null}
+ const signature=[raw.samples,raw.samples?.length,raw.events,raw.events?.length,raw.timer,raw.elapsed,raw.distance];
+ if(streamCache?.raw===raw&&signature.every((v,i)=>Object.is(v,streamCache.signature[i])))return streamCache.stream;
+ const stream=buildActivityStream(raw);
+ streamCache={raw,signature,stream};return stream;
+}
+function speedChartSeries(a){
+ const points=activityStream(a?.cyclingRaw)?.rawSpeed;
+ return points?.length>1?points.map(p=>[p[0],p[1]]):a?.speedSeries||[];
+}
+function analyze(raw,km){return DISTANCES.includes(km)?analyzeStream(buildActivityStream(raw),km):null}
+function analyzeStream(stream,km){
+ if(!stream||!DISTANCES.includes(km))return null;
+ const {intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer}=stream;
  const buckets=Array.from({length:Math.ceil(total/km-1e-9)},(_,i)=>newBucket(i*km,Math.min(total,(i+1)*km)));
  const overall=newBucket(0,total);
  const at=d=>buckets[Math.max(0,Math.min(buckets.length-1,Math.floor((d+1e-9)/km)))];
  for(const q of intervals){
+  if(q.state==="paused"||q.state==="stationary")continue;
   const span=q.end-q.start,cuts=[q.start,q.end];
   if(span>0)for(let mark=(Math.floor((q.start+1e-9)/km)+1)*km;mark<q.end-1e-9;mark+=km)cuts.push(mark);
   cuts.sort((x,y)=>x-y);
@@ -140,17 +180,6 @@ function analyze(raw,km){
    }
   }
  }
- const timerKnown=events.length>0||finite(raw.timer)&&Math.abs(raw.timer-recordElapsed)<=2;
- const timerMismatch=finite(raw.timer)&&Math.abs(activeTime-raw.timer)>Math.max(3,raw.timer*.01);
- const reliableTimer=timerKnown&&!timerMismatch;
- const sessionDistance=finite(raw.distance)?raw.distance/1000:null;
- const distanceMismatch=finite(sessionDistance)&&Math.abs(rawDistance-sessionDistance)>Math.max(.05,sessionDistance*.005);
- const edgeElapsed=finite(raw.elapsed)&&raw.elapsed>=recordElapsed-2?Math.max(recordElapsed,raw.elapsed):recordElapsed;
- const unobserved=Math.max(0,edgeElapsed-recordElapsed);
- // Missing timer metadata is not the same as contradictory metadata. Permit
- // explicitly estimated movement from the recorded samples only, with the same
- // distance and uncertainty checks. Do not invent device timer or pause totals.
- const sampleFallback=!events.length&&!finite(raw.timer)&&unobserved<=3;
  function finishBucket(b){
   const uncertainty=b.uncertainty||0,activeSeconds=b.active||0;
   // Small unknown intervals may yield an explicitly approximate result.
@@ -160,7 +189,7 @@ function analyze(raw,km){
   return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(sampleFallback||!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,elapsed:activeSeconds};
  }
  const result=finishBucket(overall),out=buckets.map(finishBucket);
- result.elapsed=edgeElapsed;result.timer=finite(raw.timer)?raw.timer:reliableTimer?activeTime:null;
+ result.elapsed=edgeElapsed;result.timer=finite(deviceTimer)?deviceTimer:reliableTimer?activeTime:null;
  result.stopped=reliableTimer&&unobserved<=3?pausedTime+stationaryTime:null;
  result.paused=pausedTime;result.stationary=stationaryTime;
  const sum=key=>out.reduce((s,r)=>s+(r[key]||0),0);
@@ -181,7 +210,7 @@ function legacy(a,km){
  if(secs>0)out.push({start,end,seconds:secs,speed:(end-start)*3600/secs});
  return {rows:out,basis:"历史分段时间（可能含暂停）",source:"历史分段",partial:finite(a.distance)&&end<a.distance-.03};
 }
-function results(a,km){return a.cyclingRaw?analyze(a.cyclingRaw,km):legacy(a,km)}
+function results(a,km){return a.cyclingRaw?analyzeStream(activityStream(a.cyclingRaw),km):legacy(a,km)}
 function timeLabel(s){if(!finite(s)||s<0)return "—";s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),ss=String(s%60).padStart(2,"0");return h?`${h}:${String(m).padStart(2,"0")}:${ss}`:`${m}:${ss}`}
 const fmt=(x,d=0)=>finite(x)?x.toFixed(d):"—";
 const labelKm=x=>Number(x.toFixed(2)).toString();
@@ -215,7 +244,7 @@ function gradeChart(a){
  return `<div class="card p18 section metric-chart"><div class="micro">GRADE · 坡度</div><p class="chart-caption">根据海拔与距离估算 · 非瞬时坡度</p><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="骑行坡度与距离曲线"><line x1="${pad}" x2="${W-pad}" y1="${H/2}" y2="${H/2}" stroke="#ead7e1"/><path d="${path}" fill="none" stroke="#9b87b3" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="chart-labels"><span>0 km · 0% 基准线</span><span>${xmax.toFixed(1)} km</span></div></div>`;
 }
 function summaryFields(a){
- const data=analyze(a.cyclingRaw,5),r=data?.overall;
+ const data=analyzeStream(activityStream(a.cyclingRaw),5),r=data?.overall;
  const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",finite(r?.speed)?(r.estimated?"≈":"")+fmt(r.speed,1)+" km/h":"—"],["移动时间",finite(r?.seconds)?(r.estimated?"≈":"")+timeLabel(r.seconds):"—"],[finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],["计时时间",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",finite(r?.power)?fmt(r.power)+" W":"—"],["标准化功率",finite(r?.np)?fmt(r.np)+" W":"—"],["平均踏频",finite(r?.cadence)?fmt(r.cadence)+" rpm":"—"],["平均心率",finite(r?.hr)?fmt(r.hr)+" bpm":"—"],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
  if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);if(!finite(r?.np)&&finite(a.cyclingRaw?.np))fields.push(["设备 NP（原始）",fmt(a.cyclingRaw.np)+" W"]);
  return fields;
@@ -241,13 +270,13 @@ async function enrich(id=state.activityID,automatic=false){
   const previous={...a};Object.assign(a,next);
   try{await storeActivity(a)}catch(e){for(const k of Object.keys(a))if(!(k in previous))delete a[k];Object.assign(a,previous);throw e}
   if(!state.manual.includes(a)||a.type!=="cycle")return;
-  refreshState.delete(id);
+  clearActivityStream();refreshState.delete(id);
   if(state.activityID===id&&state.overlay==="activity"){const old=document.querySelector(".overlay")?.scrollTop||0;showOverlay();const overlay=document.querySelector(".overlay");if(overlay)overlay.scrollTop=old}
  }catch(e){refreshState.set(id,"failed");if(state.activityID===id&&state.overlay==="activity")replacePanel();console.warn("Cycling FIT refresh failed",e)}
  finally{if(refreshState.get(id)==="busy")refreshState.delete(id)}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
-const api={rawChart,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
-if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
+const api={rawChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
+if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
 return api;
 })();

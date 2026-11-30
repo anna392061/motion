@@ -1,15 +1,16 @@
-/* MOTION. v1.4.11 — network-first, never caches private activity data. */
-const CACHE='motion-shell-v1-4-11-moving-splits1';
-const FILES=['./','./index.html','./styles.css','./theme.css','./v14.css?v=1440','./v141.css','./pace-format.js?v=1440','./v14.js?v=14100','./v141.js?v=14100','./runtime.js?v=1450','./app.js?v=14100','./strength-core.js?v=20261123-leftcheck-v2','./strength-core.css?v=20261123-leftcheck-v2','./performance.css?v=1460','./performance.js?v=1470','./cycling-analytics.js?v=14110','./peach-glow.css?v=20261111','./peach-glow-glass.css?v=20261123-sports2','./sport-icons/run.png','./sport-icons/cycle.png','./sport-icons/strength.png','./sport-icons/tennis.png','./manifest.webmanifest','./icon.svg','./apple-touch-icon.png'];
+/* MOTION. v1.4.12 dev.02e — scoped, allowlisted app-shell cache. */
+const PREFIX='motion-shell:'+self.registration.scope+':';
+const CACHE=PREFIX+'v1-4-12-dev02e';
+const FILES=['./','./index.html','./styles.css','./theme.css','./v14.css?v=1440','./v141.css','./pace-format.js?v=1440','./v14.js?v=14120e','./v141.js?v=14120e','./runtime.js?v=14120e','./app.js?v=14120e','./strength-core.js?v=20261123-leftcheck-v2','./strength-core.css?v=20261123-leftcheck-v2','./performance.css?v=1460','./performance.js?v=1470','./cycling-analytics.js?v=14120e','./peach-glow.css?v=20261111','./peach-glow-glass.css?v=20261123-sports2','./sport-icons/run.png','./sport-icons/cycle.png','./sport-icons/strength.png','./sport-icons/tennis.png','./manifest.webmanifest','./icon.svg','./apple-touch-icon.png'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(FILES)).then(()=>self.skipWaiting())));
-self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('motion-shell-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith(PREFIX)&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',event=>{
  const url=new URL(event.request.url);
- if(event.request.method!=='GET'||url.origin!==self.location.origin)return;
+ if(event.request.method!=='GET'||url.origin!==self.location.origin||!FILES.some(file=>new URL(file,self.registration.scope).href===url.href))return;
  event.respondWith(fetch(event.request).then(response=>{
    if(response.ok&&FILES.some(file=>new URL(file,self.registration.scope).href===event.request.url)){
      const clone=response.clone();caches.open(CACHE).then(cache=>cache.put(event.request,clone)).catch(()=>{});
    }
    return response;
- }).catch(()=>caches.match(event.request)));
+ }).catch(()=>caches.open(CACHE).then(cache=>cache.match(event.request)).then(hit=>hit||Response.error())));
 });

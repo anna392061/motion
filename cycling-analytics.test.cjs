@@ -81,5 +81,30 @@ const count=(function runTests(api){
   const result=api.analyze(fallbackRaw,k);
   test(near(result.rows.reduce((sum,r)=>sum+r.seconds,0),1200)&&result.checks.time&&result.checks.distance,"fallback conservation "+k);
  }
+
+ // Stage 02-B: reusable in-memory timeline without changing time or distance semantics.
+ const stream=api.buildActivityStream(pause), frozenRaw=JSON.stringify(pause);
+ test(stream.schemaVersion===1&&stream.intervals.length===1300,"stream includes all recorded intervals");
+ test(near(stream.intervals.reduce((s,q)=>s+q.paused,0),100),"stream retains pause duration");
+ test(near(stream.intervals.reduce((s,q)=>s+q.moving,0),1200),"stream retains moving duration");
+ test(stream.intervals.some(q=>q.state==="paused"&&q.start===q.end),"paused interval state and distance");
+ const stopStream=api.buildActivityStream(stop);
+ test(near(stopStream.intervals.reduce((s,q)=>s+q.stationary,0),100),"stream retains stationary duration");
+ test(stopStream.intervals.every(q=>near(q.t1-q.t0,q.live+q.paused)),"recorded interval time conserved");
+ for(const k of [5,10,20,30]){
+  test(JSON.stringify(api.analyzeStream(stream,k))===JSON.stringify(api.analyze(pause,k)),"same prepared and standalone analysis "+k);
+  test(JSON.stringify(api.results({cyclingRaw:pause},k))===JSON.stringify(api.analyze(pause,k)),"same cached and standalone analysis "+k);
+ }
+ test(JSON.stringify(pause)===frozenRaw,"analysis does not mutate raw data");
+ const chart=api.speedChartSeries({cyclingRaw:stop});
+ test(chart.length<=381&&chart.some(p=>p[1]===0)&&chart[0][0]===0&&chart.at(-1)[0]===1300,"raw speed chart retains stopped samples and elapsed axis");
+ chart[0][1]=999;test(api.speedChartSeries({cyclingRaw:stop})[0][1]!==999,"chart cannot mutate cache");
+ test(api.speedChartSeries({speedSeries:[[0,1],[1,2]]}).length===2,"historical chart fallback");
+ const activity={cyclingRaw:pause};api.results(activity,5);activity.cyclingRaw=raw;
+ test(near(api.results(activity,5).overall.seconds,3600),"raw replacement invalidates cache");
+ const changed={...raw};api.results({cyclingRaw:changed},5);changed.timer=3000;
+ test(api.results({cyclingRaw:changed},5).overall.seconds===null,"timer change invalidates cache");
+ api.clearActivityStream();test(near(api.results({cyclingRaw:pause},5).overall.seconds,1200),"explicit cache reset");
+ test(api.analyzeStream(null,5)===null&&api.analyzeStream(stream,7)===null,"invalid stream or split rejected");
  return count;
 })(api);console.log(count+' cycling assertions passed');

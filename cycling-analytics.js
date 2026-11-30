@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12 dev stage 02-B; independent of running */
+/* MOTION. cycling analytics — v1.4.12 dev stage 02-C; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
@@ -23,7 +23,7 @@ function fromDecoded(decoded){
  return {version:2,samples,route:route||[],events:events||[],timer:safe(session.totalTimerTime),elapsed:safe(session.totalElapsedTime),distance:safe(session.totalDistance),np:safe(session.normalizedPower,0,5000),cadence:safe(session.avgCadence,0,300),power:safe(session.avgPower,0,5000)};
 }
 function newBucket(start,end){
- return {start,end,seconds:0,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainCount:0,pieces:[],badPower:false};
+ return {start,end,seconds:0,recordedElapsed:0,recordedTimer:0,recordedPaused:0,recordedStationary:0,timeAllocationEstimated:false,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainCount:0,pieces:[],badPower:false};
 }
 function addPiece(b,dt,p,c,h,g,breakBefore,valid){
  if(dt<=0)return;
@@ -162,8 +162,20 @@ function analyzeStream(stream,km){
  const buckets=Array.from({length:Math.ceil(total/km-1e-9)},(_,i)=>newBucket(i*km,Math.min(total,(i+1)*km)));
  const overall=newBucket(0,total);
  const at=d=>buckets[Math.max(0,Math.min(buckets.length-1,Math.floor((d+1e-9)/km)))];
+ // Half-open distance buckets [start,end); a stop exactly at a split
+ // boundary belongs to the next split, except at the final distance.
+ // Times before/after the sampled span remain unallocated, not invented.
+ function addTime(target,q,ratio,approximate){
+  target.recordedElapsed+=(q.t1-q.t0)*ratio;
+  target.recordedTimer+=q.live*ratio;
+  target.recordedPaused+=q.paused*ratio;
+  target.recordedStationary+=q.stationary*ratio;
+  target.timeAllocationEstimated=target.timeAllocationEstimated||approximate;
+ }
  for(const q of intervals){
-  if(q.state==="paused"||q.state==="stationary")continue;
+  if(q.state==="paused"||q.state==="stationary"){
+   addTime(at(q.start),q,1,false);addTime(overall,q,1,false);continue;
+  }
   const span=q.end-q.start,cuts=[q.start,q.end];
   if(span>0)for(let mark=(Math.floor((q.start+1e-9)/km)+1)*km;mark<q.end-1e-9;mark+=km)cuts.push(mark);
   cuts.sort((x,y)=>x-y);
@@ -171,6 +183,11 @@ function analyzeStream(stream,km){
    const lo=cuts[j-1],hi=cuts[j],ratio=span>0?(hi-lo)/span:1;
    if(ratio<=0)continue;
    const bucket=at((lo+hi)/2);
+   // Without a sample at a distance boundary the elapsed/timer split is
+   // interpolated. A mixed moving/paused interval is particularly ambiguous.
+   const boundaryEstimate=cuts.length>2;
+   addTime(bucket,q,ratio,boundaryEstimate);
+   addTime(overall,q,ratio,false);
    for(const target of [bucket,overall]){
     target.active=(target.active||0)+q.live*ratio;
     target.uncertainty=(target.uncertainty||0)+q.uncertainty*ratio;
@@ -186,15 +203,24 @@ function analyzeStream(stream,km){
   // Do not suppress an entire 20 km segment for a one-second ambiguity.
   const ok=(reliableTimer||sampleFallback)&&!distanceMismatch&&b.seconds>0&&uncertainty<=Math.max(10,activeSeconds*.05);
   const r=finish(b,ok&&reliableTimer&&!b.npSparse);
-  return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(sampleFallback||!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,elapsed:activeSeconds};
+  return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(sampleFallback||!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,
+   moving:ok?b.seconds:null,elapsed:b.recordedElapsed,timer:reliableTimer?b.recordedTimer:null,
+   recordedElapsed:b.recordedElapsed,recordedTimer:reliableTimer?b.recordedTimer:null,
+   paused:reliableTimer?b.recordedPaused:null,stationary:b.recordedStationary,
+   timeAllocationEstimated:b.timeAllocationEstimated,timeScope:"recorded-span"};
  }
  const result=finishBucket(overall),out=buckets.map(finishBucket);
  result.elapsed=edgeElapsed;result.timer=finite(deviceTimer)?deviceTimer:reliableTimer?activeTime:null;
+ result.deviceTimer=deviceTimer;result.unallocatedElapsed=unobserved;result.timeScope="activity";
+ result.timerBasis=finite(deviceTimer)?"device-summary":reliableTimer?"recorded-events":"unavailable";
  result.stopped=reliableTimer&&unobserved<=3?pausedTime+stationaryTime:null;
- result.paused=pausedTime;result.stationary=stationaryTime;
+ result.paused=reliableTimer?pausedTime:null;result.stationary=stationaryTime;
  const sum=key=>out.reduce((s,r)=>s+(r[key]||0),0);
- const checks={distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
- if(!checks.time||!checks.distance){for(const r of [...out,result]){r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
+ const elapsedConserved=Math.abs(sum("recordedElapsed")-recordElapsed)<.01;
+ const timerConserved=reliableTimer?Math.abs(sum("recordedTimer")-activeTime)<.01:null;
+ const partitionConserved=reliableTimer?out.every(r=>Math.abs(r.recordedElapsed-r.recordedTimer-r.paused)<.01):null;
+ const checks={elapsedConserved,timerConserved,partitionConserved,distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
+ if(!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false){for(const r of [...out,result]){r.moving=r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
  return {rows:out,overall:result,movingBasis:reliableTimer?"timer-assisted":sampleFallback?"sample-estimate":"unverified",basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":sampleFallback?"无设备计时器；≈ 表示根据记录采样估算移动时间":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔或移动状态估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
 }
 function legacy(a,km){

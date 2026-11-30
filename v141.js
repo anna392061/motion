@@ -272,7 +272,7 @@ importSelectedActivities=async function(){
 // Restore reconciles link metadata on equal IDs rather than silently dropping
 // the relationships when restoring into an already populated installation.
 exportData=function(){
-  downloadJSON({format:'motion-backup-v1',appVersion:'1.4.1',exportedAt:new Date().toISOString(),activities:state.manual,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
+  downloadJSON({format:'motion-backup-v1',appVersion:'1.4.12-dev.02e',exportedAt:new Date().toISOString(),activities:state.manual,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
     'MOTION-backup-'+dateKey(new Date())+'.json');
   toast('完整备份已下载（包含力量训练关联）');
 };

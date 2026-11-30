@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.11; independent of running */
+/* MOTION. cycling analytics — v1.4.12 dev stage 02-A; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
@@ -82,10 +82,13 @@ function analyze(raw,km){
   const stoppedEvidence=!bothMoving&&(!speeds.length||speeds.some(v=>v<=.5));
   // Distance is authoritative for stationary detection, except very short samples
   // with a moving speed sensor (distance may be quantized).
-  const stationary=meters<=.01&&!bothMoving||meters/live<=.2&&stoppedEvidence;
+  // Very slow pedalling is not necessarily stationary. Require short, corroborated samples;
+  // never promote distance drift alone to movement.
+  const slowPedalling=paused<=1e-7&&dt<=MAX_GAP&&meters>.01&&speeds.length===2&&speeds.every(v=>v>.05&&v<=.5)&&[a[4],b[4]].every(c=>finite(c)&&c>0&&c<=300)&&meters/live>=Math.min(...speeds)*.5&&meters/live<=Math.max(...speeds)*2;
+  const stationary=meters<=.01&&!bothMoving||meters/live<=.2&&stoppedEvidence&&!slowPedalling;
   if(stationary){stationaryTime+=live;excludedDistance+=meters;breakBefore=true;anchor=null;continue}
   const implied=meters/live;
-  let moving=live,estimated=false,unknown=false;
+  let moving=live,estimated=slowPedalling,unknown=false;
   if(meters<=.01){
    if(live<=2&&bothMoving){estimated=true}
    else{unknown=true;moving=0}
@@ -144,13 +147,17 @@ function analyze(raw,km){
  const distanceMismatch=finite(sessionDistance)&&Math.abs(rawDistance-sessionDistance)>Math.max(.05,sessionDistance*.005);
  const edgeElapsed=finite(raw.elapsed)&&raw.elapsed>=recordElapsed-2?Math.max(recordElapsed,raw.elapsed):recordElapsed;
  const unobserved=Math.max(0,edgeElapsed-recordElapsed);
+ // Missing timer metadata is not the same as contradictory metadata. Permit
+ // explicitly estimated movement from the recorded samples only, with the same
+ // distance and uncertainty checks. Do not invent device timer or pause totals.
+ const sampleFallback=!events.length&&!finite(raw.timer)&&unobserved<=3;
  function finishBucket(b){
   const uncertainty=b.uncertainty||0,activeSeconds=b.active||0;
   // Small unknown intervals may yield an explicitly approximate result.
   // Do not suppress an entire 20 km segment for a one-second ambiguity.
-  const ok=reliableTimer&&!distanceMismatch&&b.seconds>0&&uncertainty<=Math.max(10,activeSeconds*.05);
-  const r=finish(b,ok&&!b.npSparse);
-  return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,elapsed:activeSeconds};
+  const ok=(reliableTimer||sampleFallback)&&!distanceMismatch&&b.seconds>0&&uncertainty<=Math.max(10,activeSeconds*.05);
+  const r=finish(b,ok&&reliableTimer&&!b.npSparse);
+  return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(sampleFallback||!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,elapsed:activeSeconds};
  }
  const result=finishBucket(overall),out=buckets.map(finishBucket);
  result.elapsed=edgeElapsed;result.timer=finite(raw.timer)?raw.timer:reliableTimer?activeTime:null;
@@ -159,7 +166,7 @@ function analyze(raw,km){
  const sum=key=>out.reduce((s,r)=>s+(r[key]||0),0);
  const checks={distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
  if(!checks.time||!checks.distance){for(const r of [...out,result]){r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
- return {rows:out,overall:result,basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
+ return {rows:out,overall:result,movingBasis:reliableTimer?"timer-assisted":sampleFallback?"sample-estimate":"unverified",basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":sampleFallback?"无设备计时器；≈ 表示根据记录采样估算移动时间":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔或移动状态估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
 }
 function legacy(a,km){
  const splits=a.splits||[];if(!splits.length)return null;

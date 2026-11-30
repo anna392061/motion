@@ -106,5 +106,41 @@ const count=(function runTests(api){
  test(api.results({cyclingRaw:changed},5).overall.seconds===null,"timer change invalidates cache");
  api.clearActivityStream();test(near(api.results({cyclingRaw:pause},5).overall.seconds,1200),"explicit cache reset");
  test(api.analyzeStream(null,5)===null&&api.analyzeStream(stream,7)===null,"invalid stream or split rejected");
+
+ // Stage 02-C: elapsed, timer and moving time are independent.
+ const manual=api.analyze(pause,5),auto=api.analyze(stop,5);
+ const times=(r)=>[r.elapsed,r.timer,r.moving];
+ test(JSON.stringify(times(manual.rows[1]))===JSON.stringify([600,500,500]),"manual pause only increases elapsed");
+ test(JSON.stringify(times(auto.rows[1]))===JSON.stringify([600,600,500]),"stationary timer increases elapsed and timer");
+ test(manual.rows[1].paused===100&&manual.rows[1].stationary===0,"manual pause recorded in split");
+ test(auto.rows[1].paused===0&&auto.rows[1].stationary===100,"stationary recorded in split");
+ test(JSON.stringify(times(manual.overall))===JSON.stringify([1300,1200,1200]),"manual activity time bases");
+ test(JSON.stringify(times(auto.overall))===JSON.stringify([1300,1300,1200]),"stationary activity time bases");
+ for(const k of [5,10,20,30]){
+  for(const fixture of [pause,stop,absent]){
+   const result=api.analyze(fixture,k);
+   const total=key=>result.rows.reduce((sum,r)=>sum+r[key],0);
+   test(near(total("elapsed"),1300)&&near(total("timer"),result.overall.timer)&&near(total("moving"),1200),"all time bases conserved "+k);
+   test(result.checks.elapsedConserved&&result.checks.timerConserved&&result.checks.partitionConserved,"partition checks "+k);
+  }
+ }
+ const noTimer=api.analyze(fallbackRaw,5);
+ test(noTimer.rows.every(r=>r.timer===null&&r.paused===null)&&noTimer.overall.timer===null,"fallback does not claim known timer or pause");
+ test(near(noTimer.rows.reduce((sum,r)=>sum+r.elapsed,0),1300)&&near(noTimer.overall.moving,1200),"fallback preserves observed elapsed");
+ const edge=api.analyze({...pause,elapsed:1400},5);
+ test(edge.overall.elapsed===1400&&edge.overall.unallocatedElapsed===100&&near(edge.rows.reduce((sum,r)=>sum+r.elapsed,0),1300),"unsampled activity edges not fabricated");
+ const boundary={samples:Array.from({length:1301},(_,i)=>[i,(i<=500?i:i<600?500:i-100)*10,i>=500&&i<600?0:10,100,80,120,20]),timer:1200,elapsed:1300,events:[{t:0,action:"start"},{t:500,action:"stop"},{t:600,action:"start"},{t:1300,action:"stop"}]};
+ const exact=api.analyze(boundary,5);
+ test(exact.rows[0].paused===0&&exact.rows[1].paused===100,"boundary stop assigned to next split");
+ const tail={samples:Array.from({length:1101},(_,i)=>[i,Math.min(i,1000)*10,i>=1000?0:10,100,80,120,20]),timer:1100,elapsed:1100,events:[{t:0,action:"start"},{t:1100,action:"stop"}]};
+ const tailResult=api.analyze(tail,5);
+ test(tailResult.rows.length===2&&tailResult.rows[1].stationary===100&&near(tailResult.rows[1].elapsed,600),"final stop assigned to last split");
+ const crossing={samples:[[0,0,10,100,80,120,20],[499,4990,10,100,80,120,20],[511,5010,10,100,80,120,20],[1010,10000,10,100,80,120,20]],timer:1000,elapsed:1010,events:[{t:0,action:"start"},{t:500,action:"stop"},{t:510,action:"start"},{t:1010,action:"stop"}]};
+ const cross=api.analyze(crossing,5);
+ test(cross.rows.every(r=>r.timeAllocationEstimated)&&near(cross.rows.reduce((sum,r)=>sum+r.elapsed,0),1010),"interpolated boundary allocation marked");
+ test(cross.checks.elapsedConserved&&cross.checks.timerConserved,"mixed boundary conserved");
+ const historical=api.legacy({distance:1,splits:[{km:1,distanceKm:1,seconds:120}]},5);
+ test(historical.rows[0].timer===undefined&&historical.rows[0].moving===undefined,"legacy time not relabelled");
+ test(!api.renderSplits({type:"cycle",cyclingRaw:pause}).includes(">总耗时</th>"),"default table stays minimal");
  return count;
 })(api);console.log(count+' cycling assertions passed');

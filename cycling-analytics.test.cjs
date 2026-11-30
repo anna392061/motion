@@ -142,5 +142,37 @@ const count=(function runTests(api){
  const historical=api.legacy({distance:1,splits:[{km:1,distanceKm:1,seconds:120}]},5);
  test(historical.rows[0].timer===undefined&&historical.rows[0].moving===undefined,"legacy time not relabelled");
  test(!api.renderSplits({type:"cycle",cyclingRaw:pause}).includes(">总耗时</th>"),"default table stays minimal");
+
+ // Stage 02-D: provenance and quality classification, without probability scores.
+ const verified=api.analyze(raw,5);
+ test(verified.quality.status==="verified"&&verified.overall.quality.movingTime.status==="verified","clean movement verified");
+ test(verified.overall.coverage.power===1&&verified.overall.quality.power.status==="verified","complete power coverage");
+ test(verified.rows[0].quality.np.status==="unavailable"&&verified.rows[0].quality.np.reasons.includes("np_duration_under_600s"),"short NP explained");
+ const estimated=api.analyze(fallbackRaw,5);
+ test(estimated.quality.status==="estimated"&&estimated.overall.quality.movingTime.reasons.includes("timer_metadata_missing"),"missing timer estimates labelled");
+ test(estimated.overall.quality.timerTime.status==="unavailable"&&estimated.overall.quality.np.status==="unavailable","no fabricated timer or NP quality");
+ const conflict=api.analyze({...raw,distance:35000},5);
+ test(conflict.quality.status==="conflicting"&&conflict.rows.every(r=>r.quality.movingSpeed.status==="conflicting"&&r.speed===null),"distance conflict classified");
+ const timerConflict=api.analyze({...raw,timer:3400},5);
+ test(timerConflict.quality.status==="conflicting"&&timerConflict.overall.quality.timerTime.status==="conflicting","timer contradiction classified");
+ const missingEvents=api.analyze({...raw,timer:3400,events:[]},5);
+ test(missingEvents.overall.quality.timerTime.status==="partial"&&missingEvents.overall.quality.movingTime.status==="unavailable","summary without events is not automatically contradictory");
+ const partialGap=api.analyze({...raw,samples:raw.samples.filter(r=>r[0]<300||r[0]>700).map(r=>[r[0],r[1],null,...r.slice(3)])},5);
+ test(partialGap.quality.status==="partial"&&partialGap.rows[0].quality.movingTime.status==="partial"&&partialGap.rows[2].quality.movingTime.status==="verified","major gaps localised");
+ const noPower=api.analyze({...raw,samples:raw.samples.map(x=>[...x.slice(0,3),null,...x.slice(4)])},5);
+ test(noPower.overall.power===null&&noPower.overall.coverage.power===0&&noPower.overall.quality.power.status==="unavailable","missing power distinct from zero");
+ test(zero.overall.quality.power.status==="verified"&&zero.overall.power===0,"actual zero power valid");
+ const partialPower=api.analyze({...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])},5);
+ test(near(partialPower.overall.coverage.power,.99)&&partialPower.overall.power===100&&partialPower.overall.quality.power.status==="partial","available but partially covered power");
+ const insufficientPower=api.analyze({...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<360?null:x[3],...x.slice(4)])},5);
+ test(insufficientPower.overall.power===null&&insufficientPower.overall.quality.power.status==="partial","insufficient coverage suppresses metric");
+ test(api.analyze({...pause,elapsed:1400},5).overall.quality.elapsedTime.status==="partial","unsampled edges indicated");
+ test(api.analyze({...pause,elapsed:1000},5).overall.quality.elapsedTime.status==="conflicting","shorter device elapsed contradiction");
+ test(cross.rows.every(r=>r.quality.elapsedTime.status==="estimated"),"boundary allocation quality");
+ test(historical.quality.status==="unavailable"&&historical.rows[0].quality.movingTime.status==="unavailable","legacy moving time not claimed");
+ test(api.renderSplits({type:"cycle",cyclingRaw:{...raw,distance:35000}}).includes("数据冲突"),"conflict visible in existing helper");
+ test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("含估算值"),"estimate visible in existing helper");
+ test(!api.renderSplits({type:"cycle",cyclingRaw:raw}).includes("数据质量："),"clean results no extra status");
+ test(api.summaryFields({type:"cycle",cyclingRaw:fallbackRaw,minutes:20}).some(x=>x[0]==="历史记录时长"),"unknown timer not mislabeled");
  return count;
 })(api);console.log(count+' cycling assertions passed');

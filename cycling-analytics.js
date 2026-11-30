@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12 dev stage 02-E; independent of running */
+/* MOTION. cycling analytics — v1.4.12 dev stage 02-F; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;

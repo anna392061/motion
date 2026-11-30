@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12 dev stage 02-D; independent of running */
+/* MOTION. cycling analytics — v1.4.12 dev stage 02-E; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
@@ -151,7 +151,14 @@ function activityStream(raw){
  const signature=[raw.samples,raw.samples?.length,raw.events,raw.events?.length,raw.timer,raw.elapsed,raw.distance];
  if(streamCache?.raw===raw&&signature.every((v,i)=>Object.is(v,streamCache.signature[i])))return streamCache.stream;
  const stream=buildActivityStream(raw);
- streamCache={raw,signature,stream};return stream;
+ streamCache={raw,signature,stream,analyses:new Map()};return stream;
+}
+// Keep at most four compact results for the current record; public analysis
+// stays fresh so callers cannot mutate the internal cached display data.
+function displayAnalysis(raw,km){
+ const stream=activityStream(raw);if(!stream||!DISTANCES.includes(km))return null;
+ if(!streamCache.analyses.has(km))streamCache.analyses.set(km,analyzeStream(stream,km));
+ return streamCache.analyses.get(km);
 }
 function speedChartSeries(a){
  const points=activityStream(a?.cyclingRaw)?.rawSpeed;
@@ -285,7 +292,7 @@ function qualityNote(data){
  return labels[status]?" 数据质量："+labels[status]+"。":"";
 }
 function renderSplits(a){
- const data=results(a,selectedKm);
+ const data=a.cyclingRaw?displayAnalysis(a.cyclingRaw,selectedKm):legacy(a,selectedKm);
  const header=`<section class="section cycling-splits" id="cycling-splits"><div class="spread"><h2 class="section-title">分段均速</h2></div><div class="filter-line" style="margin:12px 0;gap:6px;flex-wrap:wrap">${DISTANCES.map(k=>`<button class="pill ${k===selectedKm?"active":""}" onclick="MOTIONCycling.select(${k})" aria-pressed="${k===selectedKm}">${k} km</button>`).join("")}</div><div class="filter-line" style="margin:8px 0;gap:6px"><button class="pill ${mode==="basic"?"active":""}" onclick="MOTIONCycling.view('basic')">基础表现</button><button class="pill ${mode==="training"?"active":""}" onclick="MOTIONCycling.view('training')">训练分析</button></div>`;
  const status=refreshState.get(a.id),refresh=needsRefresh(a)?`<p id="cycling-refresh-status" class="helper" aria-live="polite">${status==="failed"?"原始数据更新失败。":status==="busy"?"正在自动更新原始数据…":"正在准备原始数据更新…"}</p>${status==="failed"?`<button class="soft-btn" onclick="MOTIONCycling.enrich()" style="margin-top:8px">重试</button>`:""}`:"";
  if(!data?.rows.length)return header+`<div class="card p18"><p class="helper">尚无可用分段数据。</p>${refresh}</div></section>`;
@@ -313,7 +320,7 @@ function gradeChart(a){
  return `<div class="card p18 section metric-chart"><div class="micro">GRADE · 坡度</div><p class="chart-caption">根据海拔与距离估算 · 非瞬时坡度</p><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="骑行坡度与距离曲线"><line x1="${pad}" x2="${W-pad}" y1="${H/2}" y2="${H/2}" stroke="#ead7e1"/><path d="${path}" fill="none" stroke="#9b87b3" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="chart-labels"><span>0 km · 0% 基准线</span><span>${xmax.toFixed(1)} km</span></div></div>`;
 }
 function summaryFields(a){
- const data=analyzeStream(activityStream(a.cyclingRaw),5),r=data?.overall;
+ const data=displayAnalysis(a.cyclingRaw,5),r=data?.overall;
  const displayMetric=(key,value,format)=>!finite(value)?"—":(isApproximate(r?.quality?.[key])?"≈":"")+format(value);
  const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",displayMetric("movingSpeed",r?.speed,v=>fmt(v,1)+" km/h")],["移动时间",displayMetric("movingTime",r?.seconds,timeLabel)],[r?.quality?.elapsedTime?.status==="conflicting"?"记录跨度（设备总耗时冲突）":finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],[r?.quality?.timerTime?.status==="conflicting"?"设备计时（冲突）":finite(r?.timer??a.cyclingRaw?.timer)?"计时时间":"历史记录时长",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",displayMetric("power",r?.power,v=>fmt(v)+" W")],["标准化功率",displayMetric("np",r?.np,v=>fmt(v)+" W")],["平均踏频",displayMetric("cadence",r?.cadence,v=>fmt(v)+" rpm")],["平均心率",displayMetric("heartRate",r?.hr,v=>fmt(v)+" bpm")],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
  if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);if(!finite(r?.np)&&finite(a.cyclingRaw?.np))fields.push(["设备 NP（原始）",fmt(a.cyclingRaw.np)+" W"]);
@@ -338,12 +345,12 @@ async function enrich(id=state.activityID,automatic=false){
   const next={...a};
   for(const k of ["cyclingRaw","power","cadenceSeries","powerSeries","speedSeries","distanceTimeSeries","routeTimedPoints","routePoints","altitudeSeries","hrSeries","splits","fitChecked","fitDecoder","distance","gain","cal","hr"])if(copy[k]!=null)next[k]=copy[k];
   const previous={...a};Object.assign(a,next);
-  try{await storeActivity(a)}catch(e){for(const k of Object.keys(a))if(!(k in previous))delete a[k];Object.assign(a,previous);throw e}
+  try{await storeActivity(a,{requireIndexedDB:true})}catch(e){for(const k of Object.keys(a))if(!(k in previous))delete a[k];Object.assign(a,previous);throw e}
   if(!state.manual.includes(a)||a.type!=="cycle")return;
   clearActivityStream();refreshState.delete(id);
   if(state.activityID===id&&state.overlay==="activity"){const old=document.querySelector(".overlay")?.scrollTop||0;showOverlay();const overlay=document.querySelector(".overlay");if(overlay)overlay.scrollTop=old}
  }catch(e){refreshState.set(id,"failed");if(state.activityID===id&&state.overlay==="activity")replacePanel();console.warn("Cycling FIT refresh failed",e)}
- finally{if(refreshState.get(id)==="busy")refreshState.delete(id)}
+ finally{if(refreshState.get(id)==="busy")refreshState.delete(id);if(state.overlay!=="activity"||state.activityID!==id)clearActivityStream()}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
 const api={rawChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};

@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12 dev stage 02-C; independent of running */
+/* MOTION. cycling analytics — v1.4.12 dev stage 02-D; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
@@ -129,6 +129,8 @@ function buildActivityStream(raw){
  const distanceMismatch=finite(sessionDistance)&&Math.abs(rawDistance-sessionDistance)>Math.max(.05,sessionDistance*.005);
  const edgeElapsed=finite(raw.elapsed)&&raw.elapsed>=recordElapsed-2?Math.max(recordElapsed,raw.elapsed):recordElapsed;
  const unobserved=Math.max(0,edgeElapsed-recordElapsed);
+ const elapsedConflict=finite(raw.elapsed)&&raw.elapsed<recordElapsed-2;
+ const timerConflict=timerMismatch&&(events.length>0||raw.timer>edgeElapsed+3);
  // Missing timer metadata is not the same as contradictory metadata. Permit
  // explicitly estimated movement from the recorded samples only, with the same
  // distance and uncertainty checks. Do not invent device timer or pause totals.
@@ -138,7 +140,7 @@ function buildActivityStream(raw){
  const speedSamples=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[2])).map(r=>[r[0],r[2]]);
  const stride=Math.max(1,Math.ceil(speedSamples.length/380));
  const rawSpeed=speedSamples.filter((_,i)=>i%stride===0||i===speedSamples.length-1);
- return {schemaVersion:1,intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer:finite(raw.timer)?raw.timer:null,rawSpeed};
+ return {schemaVersion:1,intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer:finite(raw.timer)?raw.timer:null,timerConflict,elapsedConflict,deviceElapsed:finite(raw.elapsed)?raw.elapsed:null,rawSpeed};
 }
 // Only the activity currently being viewed is cached in memory. Raw objects are
 // replaced on import/refresh; openActivity also explicitly clears this cache.
@@ -156,9 +158,18 @@ function speedChartSeries(a){
  return points?.length>1?points.map(p=>[p[0],p[1]]):a?.speedSeries||[];
 }
 function analyze(raw,km){return DISTANCES.includes(km)?analyzeStream(buildActivityStream(raw),km):null}
+// Quality is categorical evidence, not a statistical confidence score.
+const quality=(status,...reasons)=>({status,reasons});
+const isApproximate=q=>q?.status==="estimated"||q?.status==="partial";
+function metricQuality(value,coverage,computed,estimated,reason){
+ if(!computed)return quality("unavailable","moving_metrics_unavailable");
+ if(!finite(value))return quality(coverage>0&&coverage<1?"partial":"unavailable",reason);
+ if(coverage<1-1e-8)return quality("partial",reason);
+ return estimated?quality("estimated","estimated_moving_time"):quality("verified","recorded_samples");
+}
 function analyzeStream(stream,km){
  if(!stream||!DISTANCES.includes(km))return null;
- const {intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer}=stream;
+ const {intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer,timerConflict,elapsedConflict,deviceElapsed}=stream;
  const buckets=Array.from({length:Math.ceil(total/km-1e-9)},(_,i)=>newBucket(i*km,Math.min(total,(i+1)*km)));
  const overall=newBucket(0,total);
  const at=d=>buckets[Math.max(0,Math.min(buckets.length-1,Math.floor((d+1e-9)/km)))];
@@ -221,7 +232,31 @@ function analyzeStream(stream,km){
  const partitionConserved=reliableTimer?out.every(r=>Math.abs(r.recordedElapsed-r.recordedTimer-r.paused)<.01):null;
  const checks={elapsedConserved,timerConserved,partitionConserved,distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
  if(!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false){for(const r of [...out,result]){r.moving=r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
- return {rows:out,overall:result,movingBasis:reliableTimer?"timer-assisted":sampleFallback?"sample-estimate":"unverified",basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":sampleFallback?"无设备计时器；≈ 表示根据记录采样估算移动时间":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔或移动状态估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
+ // Attach per-metric evidence after conservation checks, without changing
+ // moving calculations or replacing sensor absence with numeric zero.
+ const invalidPartition=!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false;
+ function annotate(r,b,isOverall){
+  const reasons=[];
+  if(sampleFallback)reasons.push("timer_metadata_missing");
+  if(b.estimated)reasons.push("movement_inferred");
+  if(b.uncertainty>0)reasons.push("uncertain_intervals");
+  if(b.timeAllocationEstimated)reasons.push("distance_boundary_interpolated");
+  if(isOverall&&unobserved>0)reasons.push("unobserved_activity_edges");
+  const movingQuality=invalidPartition?quality("conflicting","partition_conservation_failed"):distanceMismatch?quality("conflicting","session_distance_mismatch"):timerConflict?quality("conflicting","timer_metadata_mismatch"):!finite(r.moving)?quality(b.uncertainty>0?"partial":"unavailable",b.uncertainty>0?"uncertain_intervals":unobserved>0?"unobserved_activity_edges":"timer_evidence_insufficient"):reasons.length?quality("estimated",...reasons):quality("verified","recorded_samples","timer_evidence");
+  const elapsedQuality=invalidPartition||elapsedConflict?quality("conflicting",invalidPartition?"partition_conservation_failed":"elapsed_metadata_mismatch"):isOverall&&unobserved>0?quality("partial","unobserved_activity_edges"):b.timeAllocationEstimated?quality("estimated","distance_boundary_interpolated"):isOverall&&!finite(deviceElapsed)?quality("estimated","recorded_span_only"):quality("verified","recorded_timestamps");
+  const timerQuality=invalidPartition||timerConflict?quality("conflicting",invalidPartition?"partition_conservation_failed":"timer_metadata_mismatch"):!finite(r.timer)?quality("unavailable","timer_evidence_insufficient"):!reliableTimer?quality("partial","timer_summary_without_event_reconciliation"):b.timeAllocationEstimated?quality("estimated","distance_boundary_interpolated"):isOverall&&unobserved>0?quality("partial","unobserved_activity_edges"):quality("verified","timer_evidence");
+  const cover=(seconds)=>b.seconds>0?Math.max(0,Math.min(1,(seconds||0)/b.seconds)):0;
+  const computed=finite(r.moving),estimated=isApproximate(movingQuality);
+  const coverage={power:cover(b.powerTime),cadence:cover(b.cadenceKnown),heartRate:cover(b.hrTime)};
+  const sensorQuality=(value,c,why)=>movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):metricQuality(value,c,computed,estimated,why);
+  const npQuality=movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):!computed?quality("unavailable","moving_metrics_unavailable"):finite(r.np)?(estimated?quality("estimated","estimated_moving_time"):quality("verified","recorded_power_samples")):!reliableTimer?quality("unavailable","timer_evidence_insufficient"):b.seconds<600?quality("unavailable","np_duration_under_600s"):b.npSparse||b.badPower||coverage.power<.99?quality(coverage.power>0?"partial":"unavailable","np_power_sampling_insufficient"):quality("unavailable","np_continuous_window_insufficient");
+  r.quality={movingTime:movingQuality,movingSpeed:movingQuality,elapsedTime:elapsedQuality,timerTime:timerQuality,power:sensorQuality(r.power,coverage.power,"power_coverage_insufficient"),np:npQuality,cadence:sensorQuality(r.cadence,coverage.cadence,"cadence_coverage_insufficient"),heartRate:sensorQuality(r.hr,coverage.heartRate,"heart_rate_coverage_insufficient"),gain:movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):finite(r.gain)?quality("estimated","smoothed_elevation"):quality("unavailable","elevation_evidence_insufficient")};
+  r.coverage=coverage;
+ }
+ out.forEach((r,i)=>annotate(r,buckets[i],false));annotate(result,overall,true);
+ const movingStatuses=out.map(r=>r.quality.movingTime.status);
+ const dataQuality=result.quality.movingTime.status==="conflicting"?"conflicting":movingStatuses.some(x=>x==="conflicting")?"conflicting":movingStatuses.some(x=>x==="partial"||x==="unavailable")?(out.some(r=>finite(r.moving))?"partial":result.quality.movingTime.status):result.quality.movingTime.status==="estimated"||movingStatuses.includes("estimated")?"estimated":result.quality.movingTime.status;
+ return {quality:{status:dataQuality,scope:"moving_metrics",reasons:result.quality.movingTime.reasons},rows:out,overall:result,movingBasis:reliableTimer?"timer-assisted":sampleFallback?"sample-estimate":"unverified",basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":sampleFallback?"无设备计时器；≈ 表示根据记录采样估算移动时间":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔或移动状态估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
 }
 function legacy(a,km){
  const splits=a.splits||[];if(!splits.length)return null;
@@ -234,21 +269,29 @@ function legacy(a,km){
   }
  }
  if(secs>0)out.push({start,end,seconds:secs,speed:(end-start)*3600/secs});
- return {rows:out,basis:"历史分段时间（可能含暂停）",source:"历史分段",partial:finite(a.distance)&&end<a.distance-.03};
+ const partial=finite(a.distance)&&end<a.distance-.03;
+ for(const r of out)r.quality={movingTime:quality("unavailable","legacy_time_basis_unknown"),movingSpeed:quality("unavailable","legacy_time_basis_unknown"),legacyTime:quality("estimated","legacy_time_basis_unknown")};
+ return {rows:out,quality:quality(partial?"partial":"unavailable","legacy_time_basis_unknown"),basis:"历史分段时间（可能含暂停）",source:"历史分段",partial};
 }
 function results(a,km){return a.cyclingRaw?analyzeStream(activityStream(a.cyclingRaw),km):legacy(a,km)}
 function timeLabel(s){if(!finite(s)||s<0)return "—";s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),ss=String(s%60).padStart(2,"0");return h?`${h}:${String(m).padStart(2,"0")}:${ss}`:`${m}:${ss}`}
 const fmt=(x,d=0)=>finite(x)?x.toFixed(d):"—";
 const labelKm=x=>Number(x.toFixed(2)).toString();
 let selectedKm=5,mode="basic";
+function qualityNote(data){
+ if(!data||data.source!=="FIT")return "";
+ const status=data.quality?.status;
+ const labels={estimated:"含估算值（≈）",partial:"部分分段数据不足",unavailable:"移动时间依据不足",conflicting:"数据冲突，相关计算已停用"};
+ return labels[status]?" 数据质量："+labels[status]+"。":"";
+}
 function renderSplits(a){
  const data=results(a,selectedKm);
  const header=`<section class="section cycling-splits" id="cycling-splits"><div class="spread"><h2 class="section-title">分段均速</h2></div><div class="filter-line" style="margin:12px 0;gap:6px;flex-wrap:wrap">${DISTANCES.map(k=>`<button class="pill ${k===selectedKm?"active":""}" onclick="MOTIONCycling.select(${k})" aria-pressed="${k===selectedKm}">${k} km</button>`).join("")}</div><div class="filter-line" style="margin:8px 0;gap:6px"><button class="pill ${mode==="basic"?"active":""}" onclick="MOTIONCycling.view('basic')">基础表现</button><button class="pill ${mode==="training"?"active":""}" onclick="MOTIONCycling.view('training')">训练分析</button></div>`;
  const status=refreshState.get(a.id),refresh=needsRefresh(a)?`<p id="cycling-refresh-status" class="helper" aria-live="polite">${status==="failed"?"原始数据更新失败。":status==="busy"?"正在自动更新原始数据…":"正在准备原始数据更新…"}</p>${status==="failed"?`<button class="soft-btn" onclick="MOTIONCycling.enrich()" style="margin-top:8px">重试</button>`:""}`:"";
  if(!data?.rows.length)return header+`<div class="card p18"><p class="helper">尚无可用分段数据。</p>${refresh}</div></section>`;
  const training=mode==="training",heads=training?["路段 km","均功率 W","NP W","踏频 rpm","心率 bpm","爬升 m"]:(data.source==="FIT"?["路段 km","移动时间","均速 km/h"]:["路段 km","历史用时","历史均速 km/h"]);
- const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[fmt(r.power),fmt(r.np),fmt(r.cadence),fmt(r.hr),fmt(r.gain)]:[`${r.estimated&&finite(r.seconds)?"≈":""}${timeLabel(r.seconds)}`,`${r.estimated&&finite(r.speed)?"≈":""}${fmt(r.speed,1)}`])]);
- return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 至少10分钟且采样充分。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}</p>${refresh}</div></section>`;
+ const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[[r.power,"power"],[r.np,"np"],[r.cadence,"cadence"],[r.hr,"heartRate"],[r.gain,"gain"]].map(([value,key])=>(finite(value)&&isApproximate(r.quality?.[key])?"≈":"")+fmt(value)):[`${(r.estimated||isApproximate(r.quality?.movingTime))&&finite(r.seconds)?"≈":""}${timeLabel(r.seconds)}`,`${(r.estimated||isApproximate(r.quality?.movingSpeed))&&finite(r.speed)?"≈":""}${fmt(r.speed,1)}`])]);
+ return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 至少10分钟且采样充分。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}</p>${refresh}</div></section>`;
 }
 function gradeSeries(raw){
  const points=[];
@@ -271,7 +314,7 @@ function gradeChart(a){
 }
 function summaryFields(a){
  const data=analyzeStream(activityStream(a.cyclingRaw),5),r=data?.overall;
- const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",finite(r?.speed)?(r.estimated?"≈":"")+fmt(r.speed,1)+" km/h":"—"],["移动时间",finite(r?.seconds)?(r.estimated?"≈":"")+timeLabel(r.seconds):"—"],[finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],["计时时间",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",finite(r?.power)?fmt(r.power)+" W":"—"],["标准化功率",finite(r?.np)?fmt(r.np)+" W":"—"],["平均踏频",finite(r?.cadence)?fmt(r.cadence)+" rpm":"—"],["平均心率",finite(r?.hr)?fmt(r.hr)+" bpm":"—"],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
+ const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",finite(r?.speed)?(r.estimated?"≈":"")+fmt(r.speed,1)+" km/h":"—"],["移动时间",finite(r?.seconds)?(r.estimated?"≈":"")+timeLabel(r.seconds):"—"],[finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],[finite(r?.timer??a.cyclingRaw?.timer)?"计时时间":"历史记录时长",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",finite(r?.power)?fmt(r.power)+" W":"—"],["标准化功率",finite(r?.np)?fmt(r.np)+" W":"—"],["平均踏频",finite(r?.cadence)?fmt(r.cadence)+" rpm":"—"],["平均心率",finite(r?.hr)?fmt(r.hr)+" bpm":"—"],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
  if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);if(!finite(r?.np)&&finite(a.cyclingRaw?.np))fields.push(["设备 NP（原始）",fmt(a.cyclingRaw.np)+" W"]);
  return fields;
 }

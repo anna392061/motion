@@ -13,14 +13,14 @@ async function runStorageTests(block,body){
    const tx={error:null,abort(){aborted=true;this.onabort?.()},objectStore(){return {
     getAll(){const req={};requests.push(()=>{req.result=[...pending.values()].map(copy);req.onsuccess?.()});return req},
     get(id){const req={};requests.push(()=>{req.result=pending.has(id)?copy(pending.get(id)):undefined;req.onsuccess?.()});return req},
-    put(x){pending.set(x.id,copy(x))},delete(id){pending.delete(id)},clear(){pending.clear()}
+    put(x){pending.set(x.id,copy(x))},add(x){if(pending.has(x.id))throw Error("duplicate key");pending.set(x.id,copy(x))},delete(id){pending.delete(id)},clear(){pending.clear()}
    }}};
    Promise.resolve().then(()=>{while(requests.length&&!aborted)requests.shift()();if(aborted)return;if(failNext||(mode==="readonly"&&failRead)){failNext=false;tx.error=Error("simulated failure");tx.onabort?.();return}
     if(mode==="readwrite"){disk=pending;writes++}tx.oncomplete?.()});
    return tx;
   }};
   const state={manual:[]};
-  const api=new Function("openDB","localStorage","console","alert","downloadJSON","state",block+body+"\nreturn {listSavedActivities,readFullActivities,readFullActivity,patchActivityBatch,patchVisibleActivities,linkCanonicalStrength,unlinkCanonicalStrength,deleteCanonicalActivity,storeActivity,removeSavedActivity,clearActivities,writeActivityBatch,activityStorageLabel,legacyRecoveryNotice,exportLegacyActivityRecovery,addActivity};")(
+  const api=new Function("openDB","localStorage","console","alert","downloadJSON","state",block+body+"\nreturn {listSavedActivities,readFullActivities,readFullActivity,patchActivityBatch,patchVisibleActivities,linkCanonicalStrength,unlinkCanonicalStrength,deleteCanonicalActivity,mergeCanonicalDetails,detailSnapshot,storeActivity,removeSavedActivity,clearActivities,writeActivityBatch,activityStorageLabel,legacyRecoveryNotice,exportLegacyActivityRecovery,addActivity};")(
    async()=>db,{getItem:()=>legacy,setItem(){throw Error("fallback write forbidden")},removeItem(){throw Error("fallback removal forbidden")}},
    {error(){}},()=>alerts++,(data,name)=>{exported={data,name}},state);
   return {api,state,fail:()=>failNext=true,read:()=>[...disk.values()],alerts:()=>alerts,writes:()=>writes,exported:()=>exported};
@@ -117,6 +117,32 @@ async function runStorageTests(block,body){
  test(await rejects(()=>d3.api.deleteCanonicalActivity(d3.state.manual[0]))&&d3.read().length===2,"stale deletion refuses newly linked target");
  const d4=fixture({initial:[linked,linkedWatch]});d4.state.manual=await d4.api.listSavedActivities();
  test(await rejects(()=>d4.api.patchActivityBatch([{id:"m",set:{type:"run"},remove:[],expect:{type:"strength"}}]))&&d4.read()[0].type==="strength","cannot change linked sport without unlink");
+ // C02-C1b2a: imported detail merges preserve canonical data and reject stale replacement.
+ const source={id:"source",type:"cycle",date:"2026-01-01",minutes:20,sourceKey:"garmin:1",title:"Original",cyclingRaw:{version:2,samples:[[0,0,1,70]],fitBase64:"original"},routePoints:[[0,0]],future:{keep:true}};
+ const imp=fixture({initial:[source]});imp.state.manual=await imp.api.listSavedActivities();
+ const snap=imp.api.detailSnapshot(imp.state.manual[0]);
+ await imp.api.storeActivity({...source,title:"Renamed elsewhere",future:{keep:true,newer:true},shoeId:"other"});
+ await imp.api.mergeCanonicalDetails(snap,{...source,powerSeries:[[0,100]],cyclingRaw:{version:2,samples:[[0,0,1,100]]}},"sync");
+ test(imp.read()[0].title==="Renamed elsewhere"&&imp.read()[0].shoeId==="other"&&imp.read()[0].future.newer,"canonical unrelated fields preserved");
+ test(imp.read()[0].cyclingRaw.fitBase64==="original"&&imp.read()[0].cyclingRaw.samples[0][3]===100,"archive retained with refreshed samples");
+ test(await rejects(()=>imp.api.mergeCanonicalDetails(snap,{...source,cyclingRaw:{version:2,samples:[[0,0,1,200]]}},"sync"))&&imp.read()[0].cyclingRaw.samples[0][3]===100,"stale raw replacement rejected");
+ const latest=imp.api.detailSnapshot(imp.state.manual[0]);
+ test(await rejects(()=>imp.api.mergeCanonicalDetails(latest,{...source,cyclingRaw:{version:2,samples:[[0,0,1,200]],fitBase64:"different"}},"fit"))&&imp.api.activityStorageLabel()==="IndexedDB","different original FIT refused");
+ await imp.api.mergeCanonicalDetails(latest,{...source,cyclingRaw:{version:1,samples:[[0,0,1,1]]}},"fit");
+ test(imp.read()[0].cyclingRaw.version===2,"no raw version downgrade");
+ await imp.api.mergeCanonicalDetails(latest,{...source,routePoints:[]},"sync");test(imp.read()[0].routePoints.length===1,"empty detail never erases data");
+ const absent=fixture({initial:[]});absent.state.manual=await absent.api.listSavedActivities();
+ test(await rejects(()=>absent.api.mergeCanonicalDetails(source,source,"sync"))&&absent.read().length===0,"refresh never resurrects deleted record");
+ const ded=fixture({initial:[]});ded.state.manual=await ded.api.listSavedActivities();
+ await ded.api.storeActivity(source);
+ test(await ded.api.addActivity({...source,id:"new-id",hr:125})==="duplicate"&&ded.read().length===1&&ded.read()[0].hr===125,"dedupe against current disk not stale UI");
+ test(ded.state.manual.length===1&&ded.state.manual[0].id==="source","canonical duplicate published");
+ test(await rejects(()=>ded.api.addActivity({...source,sourceKey:"garmin:2",date:"2026-02-01"}))&&ded.read().length===1,"ID collision cannot overwrite");
+ const diff=fixture({initial:[source]});diff.state.manual=await diff.api.listSavedActivities();
+ await diff.api.mergeCanonicalDetails(diff.api.detailSnapshot(diff.state.manual[0]),{...source,sourceKey:"intervals:2",routePoints:[[1,1]]},"sync");
+ test(diff.read()[0].routePoints[0][0]===0,"different source cannot replace existing detail");
+ const abort=fixture({initial:[source]});abort.state.manual=await abort.api.listSavedActivities();abort.fail();
+ test(await rejects(()=>abort.api.mergeCanonicalDetails(abort.api.detailSnapshot(abort.state.manual[0]),{...source,hr:120},"sync"))&&abort.state.manual[0].hr===undefined&&abort.read()[0].hr===undefined,"failed merge does not publish");
  return count;
 }
 runStorageTests(block,body).then(count=>console.log(count+' storage assertions passed')).catch(e=>{console.error(e);process.exitCode=1});

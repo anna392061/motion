@@ -237,13 +237,10 @@ async function enrich(){
  let done=0;
  for(const original of missing){
   try{
-   const copy={...original},id=String(original.sourceKey).split(":").slice(1).join(":");
+   const baseline=detailSnapshot(original),copy={...original},id=String(original.sourceKey).split(":").slice(1).join(":");
    if(String(original.sourceKey).startsWith("intervals:"))await importIntervalsCandidate(copy,id);
    else if(String(original.sourceKey).startsWith("garmin:"))await importGarminCandidate(copy,id);
-   for(const k of ["routeTimedPoints","distanceTimeSeries","routePoints","splits"]){
-    if(Array.isArray(copy[k])&&copy[k].length&&(!Array.isArray(original[k])||!original[k].length))original[k]=copy[k];
-   }
-   await storeActivity(original);done++;
+   if(await mergeCanonicalDetails(baseline,copy,"run"))done++;
   }catch(e){console.warn("Performance historical enrichment",e);}
  }
  refresh();toast("已尝试补充 "+done+" 条历史记录");

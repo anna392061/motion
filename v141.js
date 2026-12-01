@@ -195,21 +195,18 @@ importSelectedActivities=async function(){
         if(!isStrengthLog(candidateManual)||candidateManual.date!==c.item.date)throw Error('关联目标不存在或日期不一致，请重新选择');
       }
       let record=existing;
+      const baseline=existing?detailSnapshot(existing):null;
       if(!existing||c.needsRefresh){
         const full={...c.item};
         if(c.source==='garmin')await importGarminCandidate(full,c.id);
         else await importIntervalsCandidate(full,c.id);
         if(existing){
-          for(const [k,v] of Object.entries(full)){
-            if(['routePoints','routeTimedPoints','distanceTimeSeries','hrSeries','altitudeSeries','speedSeries','paceSeries','cadenceSeries','powerSeries','splits','gain','cal','power','hr','distance','speed','pace','minutes','duration','cyclingRaw','cyclingSport','fitChecked','fitDecoder','streamsChecked','detailChecked'].includes(k) && v!==undefined && v!==null && (!Array.isArray(v)||v.length)){
-              if(k==='routePoints'||k==='routeTimedPoints'||k==='cyclingRaw'||k==='splits'||k.endsWith('Series')||existing[k]==null||existing[k]===0||(full.type==='cycle'&&['duration','minutes','distance','speed','power'].includes(k)))existing[k]=v;
-            }
-          }
-          await storeActivity(existing);updated++;
+          if(await mergeCanonicalDetails(baseline,full,'sync'))updated++;else skipped++;
+          record=rawById(baseline.id);
         }else{
           if(full.type==='run')full.shoeId=importShoeChoices[c.key]||null;
           const result=await addActivity(full);
-          if(result==='added'){added++;record=full}else{skipped++;record=hasDuplicate(full)}
+          if(result==='added'){added++;record=rawById(full.id)}else{skipped++;record=hasDuplicate(full)}
         }
       }else{skipped++}
       if(isLinkChoice){
@@ -239,7 +236,7 @@ exportData=async function(){
     if(!confirm('存储异常：当前页面可能不完整或包含未保存的修改。是否导出仅供恢复的副本？'))return;
     activities=state.manual;
   }
-  downloadJSON({format:'motion-backup-v1',recoveryOnly,appVersion:'1.4.12-rc.16',exportedAt:new Date().toISOString(),activities,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
+  downloadJSON({format:'motion-backup-v1',recoveryOnly,appVersion:'1.4.12-rc.17',exportedAt:new Date().toISOString(),activities,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
     (recoveryOnly?'MOTION-recovery-':'MOTION-backup-')+dateKey(new Date())+'.json');
   toast(recoveryOnly?'仅供恢复的副本已生成（可能不完整）':'完整备份已生成（包含力量训练关联）');
 };
@@ -295,5 +292,5 @@ importBackup=async function(){
 
 const settingsOverlayBefore141=settingsOverlay;
 settingsOverlay=function(){
-  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC16')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`+(window.MOTIONDiagnostics?.panel()||'');
+  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC17')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`+(window.MOTIONDiagnostics?.panel()||'');
 };

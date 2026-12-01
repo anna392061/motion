@@ -688,16 +688,12 @@ async function enrich(id=state.activityID,automatic=false){
  if(!needsRefresh(a)||refreshState.get(id)==="busy"||(automatic&&refreshState.get(id)==="failed"))return;
  refreshState.set(id,"busy");if(state.activityID===id&&state.overlay==="activity")replacePanel();
  try{
-  const copy={...a};
+  const baseline=detailSnapshot(a),copy={...a};
   if(a.cyclingRaw?.fitBase64){const binary=atob(a.cyclingRaw.fitBase64),bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));const full=await parseGarminFull(bytes.buffer,"cycle");Object.assign(copy,full)}
   else await importGarminCandidate(copy,String(a.sourceKey).slice(7));
   if(!copy.cyclingRaw?.samples?.length||copy.cyclingRaw.version!==2)throw Error("原始数据未成功解析");
   if(!state.manual.includes(a)||a.type!=="cycle")return;
-  // Save a new object first, then update the visible record; never overwrite title, notes or equipment.
-  const next={...a};
-  for(const k of ["cyclingRaw","power","cadenceSeries","powerSeries","speedSeries","distanceTimeSeries","routeTimedPoints","routePoints","altitudeSeries","hrSeries","splits","fitChecked","fitDecoder","distance","gain","cal","hr"])if(copy[k]!=null)next[k]=copy[k];
-  const previous={...a};Object.assign(a,next);
-  try{await storeActivity(a,{requireIndexedDB:true})}catch(e){for(const k of Object.keys(a))if(!(k in previous))delete a[k];Object.assign(a,previous);throw e}
+  await mergeCanonicalDetails(baseline,copy,"fit");
   if(!state.manual.includes(a)||a.type!=="cycle")return;
   clearActivityStream();refreshState.delete(id);
   if(state.activityID===id&&state.overlay==="activity"){const old=document.querySelector(".overlay")?.scrollTop||0;showOverlay();const overlay=document.querySelector(".overlay");if(overlay)overlay.scrollTop=old}

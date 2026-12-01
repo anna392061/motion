@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.13; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.14; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -89,12 +89,13 @@ function extremaSeries(points,limit=380){
 const CHART_FIELDS={speed:[2,"speedSeries",3.6,0,100],power:[3,"powerSeries",1,0,5000],cadence:[4,"cadenceSeries",1,0,300],heartRate:[5,"hrSeries",1,1,254],elevation:[6,"altitudeSeries",1,-1000,10000]};
 // B05: assign discontinuity identifiers before downsampling. Keep the
 // recorded zero values; a missing sensor reading is never treated as zero.
-function chartRuns(rows,index,scale,min,max,events,gap){
+function chartRuns(rows,index,scale,min,max,events,gap,timeline=null){
  const ordered=rows.filter(p=>Array.isArray(p)&&finite(p[0]));
  if(ordered.some((p,i)=>i>0&&p[0]<ordered[i-1][0]))ordered.sort((a,b)=>a[0]-b[0]);
  const timers=(events||[]).filter(e=>finite(e.t)&&["start","stop"].includes(e.action)).sort((a,b)=>a.t-b.t);
  let eidx=0,active=true,last=null,broken=true,run=-1,low=Infinity,high=-Infinity;
  const points=[];
+ let projectedRun=-1,previousSource=null,previousMotion=null,projectionBroken=true;
  for(const row of ordered){
   const t=row[0];
   while(eidx<timers.length&&timers[eidx].t<=t){
@@ -107,9 +108,16 @@ function chartRuns(rows,index,scale,min,max,events,gap){
   if(safe(row[index],min,max)===null){broken=true;continue}
   if(broken){run++;broken=false}
   const value=row[index]*scale;
-  points.push([t,value,run]);low=Math.min(low,value);high=Math.max(high,value);
+  if(timeline){
+   const position=timeline.positions.get(t);
+   if(!position){projectionBroken=true;continue}
+   if(projectionBroken||run!==previousSource||position[1]!==previousMotion)projectedRun++;
+   points.push([position[0],value,projectedRun]);
+   previousSource=run;previousMotion=position[1];projectionBroken=false;
+  }else points.push([t,value,run]);
+  low=Math.min(low,value);high=Math.max(high,value);
  }
- return {points,runCount:run+1,min:points.length?low:null,max:points.length?high:null,xMin:ordered[0]?.[0]??null,xMax:ordered.at(-1)?.[0]??null};
+ return {points,runCount:timeline?projectedRun+1:run+1,min:points.length?low:null,max:points.length?high:null,xMin:timeline?0:ordered[0]?.[0]??null,xMax:timeline?timeline.duration:ordered.at(-1)?.[0]??null};
 }
 function extremaIndices(points,limit){
  const budget=Math.max(4,Math.min(380,Math.floor(limit)||380));
@@ -167,18 +175,6 @@ function movingChartTimeline(a){
  const timeline=positions.size>=2&&Math.abs(duration-result.moving)<.01?{positions,duration,unmapped,estimated:result.quality?.movingTime?.status!=="verified"}:null;
  streamCache.chartTimeline=timeline;return timeline;
 }
-function projectMovingChart(result,timeline){
- let run=-1,previousSource=null,previousMotion=null,broken=true,low=Infinity,high=-Infinity;
- const points=[];
- for(const p of result.points){
-  const position=timeline.positions.get(p[0]);
-  if(!position){broken=true;continue}
-  if(broken||p[2]!==previousSource||position[1]!==previousMotion)run++;
-  points.push([position[0],p[1],run]);low=Math.min(low,p[1]);high=Math.max(high,p[1]);
-  previousSource=p[2];previousMotion=position[1];broken=false;
- }
- return {points,runCount:run+1,min:points.length?low:null,max:points.length?high:null,xMin:0,xMax:timeline.duration};
-}
 function metricChartSeries(a,key,axis="elapsed"){
  const def=CHART_FIELDS[key];if(!def)return {points:[],source:"unavailable"};
  const [index,legacy,scale,min,max]=def,raw=a?.cyclingRaw?.samples;
@@ -192,9 +188,8 @@ function metricChartSeries(a,key,axis="elapsed"){
   const steps=times.slice(1).map((t,i)=>t-times[i]).filter(t=>t>0).sort((a,b)=>a-b);
   if(steps.length)gap=Math.max(MAX_GAP,steps[Math.floor(steps.length/2)]*3);
  }
- let result=chartRuns(rows,hasRaw?index:1,scale,min,max,hasRaw?a.cyclingRaw.events:[],gap);
  const timeline=axis==="moving"&&hasRaw?movingChartTimeline(a):null;
- if(timeline)result=projectMovingChart(result,timeline);
+ const result=chartRuns(rows,hasRaw?index:1,scale,min,max,hasRaw?a.cyclingRaw.events:[],gap,timeline);
  const points=sampleChartRuns(result.points);
  const span=hasRaw&&finite(result.xMin)&&finite(result.xMax)?result.xMax-result.xMin:null;
  const elapsedMatches=hasRaw&&finite(a.cyclingRaw.elapsed)&&finite(span)&&Math.abs(a.cyclingRaw.elapsed-span)<.01;
@@ -260,17 +255,29 @@ function setChartAxis(axis){
  diag?.end(mark,a.cyclingRaw?.samples?.length);
 }
 // Calculate elevation once across continuous observed movement runs.
+// Small fixed-window median with reusable scratch space; preserve the
+// previous upper-middle convention for even-sized ascent edge windows.
+function smallMedian(values,lo,hi,scratch){
+ let n=0;
+ for(let i=lo;i<hi;i++){
+  const v=values[i];let j=n++;
+  while(j>0&&scratch[j-1]>v){scratch[j]=scratch[j-1];j--}
+  scratch[j]=v;
+ }
+ return scratch[Math.floor(n/2)];
+}
 function assignElevationGain(intervals){
- let run=[];
+ let run=[];const scratch=new Array(5);
  function flush(){
   if(!run.length)return;
-  const elevations=[run[0].alt0,...run.map(q=>q.alt1)];
-  const smooth=elevations.map((_,i)=>{const s=elevations.slice(Math.max(0,i-2),i+3).sort((a,b)=>a-b);return s[Math.floor(s.length/2)]});
-  let anchor=smooth[0];
-  for(let i=1;i<smooth.length;i++){
-   const q=run[i-1],diff=smooth[i]-anchor;q.gain=0;
-   if(diff>=ELEVATION_DEADBAND-1e-8){q.gain=diff;anchor=smooth[i]}
-   else if(diff<=-ELEVATION_DEADBAND+1e-8)anchor=smooth[i];
+  const elevations=new Array(run.length+1);elevations[0]=run[0].alt0;
+  for(let i=0;i<run.length;i++)elevations[i+1]=run[i].alt1;
+  const median=i=>smallMedian(elevations,Math.max(0,i-2),Math.min(elevations.length,i+3),scratch);
+  let anchor=median(0);
+  for(let i=1;i<elevations.length;i++){
+   const value=median(i),q=run[i-1],diff=value-anchor;q.gain=0;
+   if(diff>=ELEVATION_DEADBAND-1e-8){q.gain=diff;anchor=value}
+   else if(diff<=-ELEVATION_DEADBAND+1e-8)anchor=value;
   }
   run=[];
  }
@@ -285,7 +292,8 @@ function assignElevationGain(intervals){
 // Distances are km; all time values are seconds; source samples are not modified.
 function buildActivityStream(raw){
  if(!raw)return null;
- const rows=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[1])).sort((a,b)=>a[0]-b[0]);
+ const rows=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[1]));
+ if(rows.some((r,i)=>i>0&&r[0]<rows[i-1][0]))rows.sort((a,b)=>a[0]-b[0]);
  if(rows.length<2)return null;
  const first=rows[0],last=rows.at(-1),recordElapsed=last[0]-first[0],rawDistance=(last[1]-first[1])/1000;
  if(rawDistance<=0||recordElapsed<=0||rawDistance>2000)return null;
@@ -421,13 +429,14 @@ function analyzeStream(stream,km){
   target.recordedStationary+=q.stationary*ratio;
   target.timeAllocationEstimated=target.timeAllocationEstimated||approximate;
  }
+ const cuts=[];
  for(const q of intervals){
   if(q.state==="paused"||q.state==="stationary"){
    addTime(at(q.start),q,1,false);addTime(overall,q,1,false);continue;
   }
-  const span=q.end-q.start,cuts=[q.start,q.end];
+  const span=q.end-q.start;cuts.length=0;cuts.push(q.start);
   if(span>0)for(let mark=(Math.floor((q.start+1e-9)/km)+1)*km;mark<q.end-1e-9;mark+=km)cuts.push(mark);
-  cuts.sort((x,y)=>x-y);
+  cuts.push(q.end);
   for(let j=1;j<cuts.length;j++){
    const lo=cuts[j-1],hi=cuts[j],ratio=span>0?(hi-lo)/span:1;
    if(ratio<=0)continue;
@@ -564,22 +573,25 @@ function gradeData(raw){
    if(d>samples.at(-1)[0]+1e-7)samples.push([d,q.alt1]);
   }
   // Symmetric median of up to five samples, never across a stop.
-  const smoothed=samples.map((p,i)=>{
-   const radius=Math.min(2,i,samples.length-1-i);
-   const values=samples.slice(i-radius,i+radius+1).map(v=>v[1]).sort((a,b)=>a-b);
-   return [p[0],values[radius]];
-  });
-  if(smoothed.length>=2){
+  // Only evaluate medians used by window endpoints. Do not allocate an
+  // entire smoothed altitude series for a chart of at most 600 windows.
+  if(samples.length>=2){
+   const values=samples.map(p=>p[1]),scratch=new Array(5);
    let cursor=0;
-   function altitude(d){
-    while(cursor+1<smoothed.length&&smoothed[cursor+1][0]<d-1e-7)cursor++;
-    const a=smoothed[cursor],b=smoothed[cursor+1];
-    if(Math.abs(d-a[0])<=1e-7)return a[1];
-    if(!b||d<a[0]-1e-7||d>b[0]+1e-7)return null;
-    return a[1]+(b[1]-a[1])*(d-a[0])/(b[0]-a[0]);
+   function median(i){
+    const radius=Math.min(2,i,samples.length-1-i);
+    return smallMedian(values,i-radius,i+radius+1,scratch);
    }
-   const lo=Math.max(0,Math.ceil((smoothed[0][0]-1e-7)/window));
-   const hi=Math.min(count,Math.floor((smoothed.at(-1)[0]+1e-7)/window));
+   function altitude(d){
+    while(cursor+1<samples.length&&samples[cursor+1][0]<d-1e-7)cursor++;
+    const a=samples[cursor],b=samples[cursor+1];
+    if(Math.abs(d-a[0])<=1e-7)return median(cursor);
+    if(!b||d<a[0]-1e-7||d>b[0]+1e-7)return null;
+    const first=median(cursor),second=median(cursor+1);
+    return first+(second-first)*(d-a[0])/(b[0]-a[0]);
+   }
+   const lo=Math.max(0,Math.ceil((samples[0][0]-1e-7)/window));
+   const hi=Math.min(count,Math.floor((samples.at(-1)[0]+1e-7)/window));
    for(let k=lo;k<hi;k++){
     const before=altitude(k*window),after=altitude((k+1)*window);
     if(finite(before)&&finite(after)){points[k][1]=(after-before)/window*100;points[k][2]=runId;covered+=window}

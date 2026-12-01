@@ -409,5 +409,27 @@ const count=(function runTests(api){
  const conflict={...up,timer:2};test(api.gradeSeries(conflict).length===0,"timer conflict no grade");
  const snapshot=JSON.stringify(up);api.gradeChart({cyclingRaw:up});test(snapshot===JSON.stringify(up),"grade read-only");
  }
+ // C02-B1: display cache stays bounded to the viewed raw record.
+ {
+ const raw={samples:Array.from({length:1001},(_,i)=>[i,i*7,7,i===77?386:i%30,80,120,20+Math.sin(i/40)]),timer:1000,elapsed:1000,distance:7000,events:[{t:0,action:"start"},{t:1000,action:"stop"}]};
+ const a={type:"cycle",cyclingRaw:raw};
+ api.clearActivityStream();
+ const initial=api.metricChart(a,"power","P","W","#888","moving");
+ test(initial.includes("386 W"),"cached chart retains peak");
+ const firstElapsed=api.metricChart(a,"power","P","W","#888","elapsed");
+ test(api.metricChart(a,"power","P","W","#888","moving")===initial&&api.metricChart(a,"power","P","W","#888","elapsed")===firstElapsed,"cached axes repeat exactly");
+ const external=api.metricChartSeries(a,"power","moving");external.points[0][1]=5000;
+ test(api.metricChart(a,"power","P","W","#888","moving")===initial,"public chart series does not expose display cache");
+ const grade=api.gradeChart(a);const outside=api.gradeData(raw);outside.points[0][1]=5000;
+ test(api.gradeChart(a)===grade,"public grade does not expose display cache");
+ raw.samples=raw.samples.map((r,i)=>i===77?[...r.slice(0,3),420,...r.slice(4)]:r);
+ const updated=api.metricChart(a,"power","P","W","#888","moving");
+ test(updated!==initial&&updated.includes("420 W"),"sample array replacement invalidates display cache");
+ const other={type:"cycle",cyclingRaw:{...raw,samples:raw.samples.map(r=>[...r.slice(0,3),70,...r.slice(4)])}};
+ test(api.metricChart(other,"power","P","W","#888","moving").includes("70–70 W"),"switch activity does not reuse previous display");
+ api.clearActivityStream();test(api.metricChart(a,"power","P","W","#888","moving")===updated,"clear then recompute exactly");
+ const before=JSON.stringify(raw);api.gradeChart(a);api.metricChart(a,"power","P","W","#888","elapsed");test(JSON.stringify(raw)===before,"display cache read-only");
+ api.clearActivityStream();
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

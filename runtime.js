@@ -153,13 +153,15 @@ async function mutateCanonicalActivities(ids,plan){
    const rows=new Map(),result={result:null};
    function apply(){
     try{
-     const change=plan(rows),put=change.put||[],remove=change.remove||[];
+     const change=plan(rows),put=change.put||[],remove=change.remove||[],insert=change.insert||[];
      const touched=new Set();
      for(const row of put){if(!row||!rows.has(row.id)||touched.has(row.id))throw Error('无效的事务修改');touched.add(row.id)}
      for(const id of remove){if(!rows.has(id)||touched.has(id))throw Error('无效的事务删除');touched.add(id)}
+     for(const row of insert){if(!row||typeof row.id!=='string'||!row.id||rows.has(row.id)||touched.has(row.id))throw activityConflict();touched.add(row.id)}
      for(const row of put)store.put(row);
+     for(const row of insert)store.add(row);
      for(const id of remove)store.delete(id);
-     result.result={put,remove};
+     result.result={put,remove,insert};
     }catch(e){abortWith(e)}
    }
    if(ids===null){
@@ -252,17 +254,82 @@ async function hydrate(){
  if('serviceWorker' in navigator && window.location.protocol==='https:'){void navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(e=>console.warn('Service worker:',e))}
 }
 function getStart(a){return new Date(a.start || a.date+'T12:00:00').getTime()}
-function hasDuplicate(candidate){const exact=state.manual.find(a=>a.sourceKey&&candidate.sourceKey&&a.sourceKey===candidate.sourceKey);if(exact)return exact;
- return state.manual.find(a=>!(a.type==='strength'&&candidate.type==='strength'&&(!!a.log!==!!candidate.log))&&a.type===candidate.type&&a.date===candidate.date&&
+function hasDuplicate(candidate,records=state.manual){const exact=records.find(a=>a.sourceKey&&candidate.sourceKey&&a.sourceKey===candidate.sourceKey);if(exact)return exact;
+ return records.find(a=>!(a.type==='strength'&&candidate.type==='strength'&&(!!a.log!==!!candidate.log))&&a.type===candidate.type&&a.date===candidate.date&&
   Math.abs(getStart(a)-getStart(candidate))<=5*60*1000&&
   Math.abs((a.minutes||0)-(candidate.minutes||0))<8&&
   (a.distance==null||candidate.distance==null||Math.abs(a.distance-candidate.distance)<=Math.max(0.4,candidate.distance*0.06)))
 }
-async function addActivity(item){if(!item||!item.type||!item.date||!Number.isFinite(item.minutes))return 'skipped';
- const old=hasDuplicate(item);if(old){const patch={...old};let changed=false;for(const f of ['routePoints','hrSeries','altitudeSeries','paceSeries','splits','gain','cal','distance','hr']){
-  const val=item[f];if((old[f]===undefined||old[f]===null||(Array.isArray(old[f])&&!old[f].length))&&val!==undefined&&val!==null){patch[f]=val;changed=true}
- }if(item.routePoints?.length&&!old.route){patch.route=true;changed=true}if(changed){await storeActivity(patch);Object.assign(old,patch)}return 'duplicate'}
- await storeActivity(item);state.manual.push(item);return 'added';
+// C02-C1b2a: explicit merge policy for imported/enriched detail.
+const DUPLICATE_FIELDS=['routePoints','hrSeries','altitudeSeries','paceSeries','splits','gain','cal','distance','hr'];
+const SYNC_FIELDS=['routePoints','routeTimedPoints','distanceTimeSeries','hrSeries','altitudeSeries','speedSeries','paceSeries','cadenceSeries','powerSeries','splits','gain','cal','power','hr','distance','speed','pace','minutes','duration','cyclingRaw','cyclingSport','fitChecked','fitDecoder','streamsChecked','detailChecked'];
+const FIT_REFRESH_FIELDS=['cyclingRaw','power','cadenceSeries','powerSeries','speedSeries','distanceTimeSeries','routeTimedPoints','routePoints','altitudeSeries','hrSeries','splits','fitChecked','fitDecoder','distance','gain','cal','hr'];
+const RUN_ENRICH_FIELDS=['routeTimedPoints','distanceTimeSeries','routePoints','splits'];
+const hasData=v=>v!==undefined&&v!==null&&(!Array.isArray(v)||v.length>0);
+const sameDetail=(a,b)=>Object.is(a,b)||a!==undefined&&b!==undefined&&JSON.stringify(a)===JSON.stringify(b);
+function detailSnapshot(row){return JSON.parse(JSON.stringify(row))}
+function checkDetailIdentity(row,baseline){
+ if(!row||['id','type','date','start','sourceKey','source'].some(k=>!Object.is(row[k],baseline[k])))throw activityConflict();
+}
+function mergeImportedDetail(row,incoming,policy,baseline=null){
+ const fields=policy==='duplicate'?DUPLICATE_FIELDS:policy==='run'?RUN_ENRICH_FIELDS:policy==='fit'?FIT_REFRESH_FIELDS:policy==='sync'?SYNC_FIELDS:null;
+ if(!fields)throw activityConflict();
+ const updated={...row};let changed=false;
+ const sameSource=!row.sourceKey||!incoming.sourceKey||row.sourceKey===incoming.sourceKey;
+ for(const k of fields){
+  let value=incoming[k];if(!hasData(value))continue;
+  const vacant=!hasData(row[k]),replace=policy==='fit'||policy==='sync'&&(k==='routePoints'||k==='routeTimedPoints'||k==='cyclingRaw'||k==='splits'||k.endsWith('Series')||row[k]===0||incoming.type==='cycle'&&['duration','minutes','distance','speed','power'].includes(k));
+  if(!vacant&&!(sameSource&&replace))continue;
+  if(k==='cyclingRaw'){
+   if(!Array.isArray(value.samples)||!value.samples.length||!Number.isFinite(value.version))continue;
+   if(row.cyclingRaw&&(!sameSource||Number.isFinite(row.cyclingRaw.version)&&value.version<row.cyclingRaw.version))continue;
+   const archived=row.cyclingRaw?.fitBase64;
+   if(archived){
+    // Preserve an original archive when an enrichment has no archive.
+    // Refuse conflicting original bytes rather than silently replacing them.
+    if(value.fitBase64&&value.fitBase64!==archived)throw activityConflict();
+    if(!value.fitBase64)value={...value,fitBase64:archived};
+   }
+  }
+  if(sameDetail(row[k],value))continue;
+  if(baseline&&replace&&!vacant&&!sameDetail(row[k],baseline[k]))throw activityConflict();
+  updated[k]=value;changed=true;
+ }
+ if(updated.routePoints?.length&&!updated.route){updated.route=true;changed=true}
+ return changed?updated:row;
+}
+function publishCanonicalRows(change){
+ for(const row of [...change.put,...change.insert]){
+  const visible=state.manual.find(x=>x.id===row.id);
+  if(visible){for(const k of Object.keys(visible))if(!Object.prototype.hasOwnProperty.call(row,k))delete visible[k];Object.assign(visible,row)}
+  else state.manual.push(row);
+ }
+}
+async function mergeCanonicalDetails(baseline,incoming,policy){
+ const change=await mutateCanonicalActivities([baseline.id],rows=>{
+  const row=rows.get(baseline.id);checkDetailIdentity(row,baseline);
+  const next=mergeImportedDetail(row,incoming,policy,baseline);
+  return {put:next===row?[]:[next]};
+ });
+ publishCanonicalRows(change);return change.put.length>0;
+}
+async function addActivity(item){
+ if(!item||typeof item.id!=='string'||!item.id||!item.type||!item.date||!Number.isFinite(item.minutes))return 'skipped';
+ // Dedupe against committed rows in the same transaction as insertion.
+ // Full scan is deliberate until a summary index exists.
+ let duplicate=null;
+ const change=await mutateCanonicalActivities(null,rows=>{
+  duplicate=hasDuplicate(item,[...rows.values()])||null;
+  if(duplicate){
+   const next=mergeImportedDetail(duplicate,item,'duplicate');
+   return {put:next===duplicate?[]:[next]};
+  }
+  if(rows.has(item.id))throw activityConflict();
+  return {insert:[item]};
+ });
+ publishCanonicalRows(change);
+ if(duplicate&&!state.manual.some(x=>x.id===duplicate.id))state.manual.push(duplicate);
+ return duplicate?'duplicate':'added';
 }
 async function updateActivitySport(){const a=state.manual.find(a=>a.id===state.activityID),field=document.getElementById('activity-type');if(!a||!field)return;const set={type:field.value},expect={type:a.type,linkedManualId:a.linkedManualId,linkedWatchId:a.linkedWatchId};if(a.distance){const m=a.minutes/a.distance;set.pace=Math.floor(m)+':'+String(Math.round((m%1)*60)).padStart(2,'0');set.speed=Number((a.distance/(a.minutes/60)).toFixed(1));Object.assign(expect,{distance:a.distance,minutes:a.minutes,pace:a.pace,speed:a.speed})}try{await patchVisibleActivities([{id:a.id,set,remove:[],expect}])}catch(e){toast(e.message);return}if(state.overlay==='activity'&&state.activityID===a.id)showOverlay();toast('已修改运动类型')}
 async function deleteSelectedActivity(){const a=state.manual.find(a=>a.id===state.activityID);if(!a||!confirm('删除「'+a.title+'」这条运动记录？'))return;await removeSavedActivity(a.id);state.manual=state.manual.filter(x=>x.id!==a.id);closeOverlay();toast('记录已删除')}

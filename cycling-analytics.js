@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.6; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.7; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -20,7 +20,7 @@ function archiveFit(buffer){const bytes=new Uint8Array(buffer);let binary="";for
 function fromDecoded(decoded){
  const {rows,route,session,events}=decoded;
  const samples=rows.map(r=>[r.t,safe(r.dist),safe(r.speed,0,100),safe(r.power,0,5000),safe(r.cadence,0,300),safe(r.hr,0,255),safe(r.alt,-1000,10000)]);
- return {version:2,samples,route:route||[],events:events||[],timer:safe(session.totalTimerTime),elapsed:safe(session.totalElapsedTime),distance:safe(session.totalDistance),np:safe(session.normalizedPower,0,5000),cadence:safe(session.avgCadence,0,300),power:safe(session.avgPower,0,5000)};
+ return {version:2,samples,route:route||[],events:events||[],timer:safe(session.totalTimerTime),elapsed:safe(session.totalElapsedTime),distance:safe(session.totalDistance),np:safe(session.normalizedPower,0,5000),cadence:safe(session.avgCadence,0,300),power:safe(session.avgPower,0,5000),ascent:safe(session.totalAscent,0,65534),heartRate:safe(session.avgHeartRate,1,254),calories:safe(session.totalCalories,0,65534),speed:safe(session.enhancedAvgSpeed,0,100)??safe(session.avgSpeed,0,100)};
 }
 function newBucket(start,end){
  return {start,end,seconds:0,recordedElapsed:0,recordedTimer:0,recordedPaused:0,recordedStationary:0,timeAllocationEstimated:false,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainTime:0,gainDistance:0,pieces:[],badPower:false};
@@ -369,13 +369,52 @@ function gradeChart(a){
  let path="",move=true;for(const [d,g] of points){if(!finite(g)){move=true;continue}path+=(move?"M":"L")+x(d).toFixed(1)+","+y(g).toFixed(1)+" ";move=false}
  return `<div class="card p18 section metric-chart"><div class="micro">GRADE · 坡度</div><p class="chart-caption">根据海拔与距离估算 · 非瞬时坡度</p><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="骑行坡度与距离曲线"><line x1="${pad}" x2="${W-pad}" y1="${H/2}" y2="${H/2}" stroke="#ead7e1"/><path d="${path}" fill="none" stroke="#9b87b3" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="chart-labels"><span>0 km · 0% 基准线</span><span>${xmax.toFixed(1)} km</span></div></div>`;
 }
+// Source priority is per metric: FIT session, independently calculated,
+// or explicitly labelled legacy value. Never treat arbitrary legacy aggregates as FIT.
 function summaryFields(a){
- const data=displayAnalysis(a.cyclingRaw,5),r=data?.overall;
- const displayMetric=(key,value,format)=>!finite(value)?"—":format(value);
- const deviceNP=safe(a.cyclingRaw?.np,0,5000);
- const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",displayMetric("movingSpeed",r?.speed,v=>fmt(v,1)+" km/h")],["移动时间",displayMetric("movingTime",r?.seconds,timeLabel)],[r?.quality?.elapsedTime?.status==="conflicting"?"记录跨度（设备总耗时冲突）":finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],[r?.quality?.timerTime?.status==="conflicting"?"设备计时（冲突）":finite(r?.timer??a.cyclingRaw?.timer)?"计时时间":"历史记录时长",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",displayMetric("power",r?.power,v=>fmt(v)+" W")],[deviceNP!==null?"标准化功率（设备）":"标准化功率（计算）",displayMetric("np",deviceNP??r?.np,v=>fmt(v)+" W")],["平均踏频",displayMetric("cadence",r?.cadence,v=>fmt(v)+" rpm")],["平均心率",displayMetric("heartRate",r?.hr,v=>fmt(v)+" bpm")],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
- if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);
+ const raw=a.cyclingRaw||{},data=displayAnalysis(a.cyclingRaw,5),r=data?.overall;
+ const fields=[];
+ function field(label,value,format,source){fields.push([label,finite(value)?format(value):"—",finite(value)?source:"unavailable"])}
+ function prefer(label,device,derived,legacy,format){
+  if(finite(device))field(label,device,format,"device");
+  else if(finite(derived))field(label,derived,format,"derived");
+  else field(label,legacy,format,"legacy");
+ }
+ const meters=safe(raw.distance,0,2000000);
+ prefer("距离",meters===null?null:meters/1000,r?.end,safe(a.distance,0,2000),v=>fmt(v,2)+" km");
+ field("移动均速",r?.speed,v=>fmt(v,1)+" km/h","derived");
+ field("移动时间",r?.seconds,timeLabel,"derived");
+ const elapsedConflict=r?.quality?.elapsedTime?.status==="conflicting";
+ field(elapsedConflict?"记录跨度（设备总耗时冲突）":finite(raw.elapsed)?"总耗时":"记录跨度（估算）",elapsedConflict?r?.elapsed:safe(raw.elapsed,0,864000)??r?.elapsed,timeLabel,!elapsedConflict&&safe(raw.elapsed,0,864000)!==null?"device":"derived");
+ field("停留时间",r?.stopped,timeLabel,"derived");
+ const timer=safe(raw.timer,0,864000);
+ field(r?.quality?.timerTime?.status==="conflicting"?"设备计时（冲突）":timer!==null||finite(r?.timer)?"计时时间":"历史记录时长",timer??r?.timer??(finite(a.minutes)?a.minutes*60:null),timeLabel,timer!==null?"device":finite(r?.timer)?"derived":"legacy");
+ prefer("平均功率",safe(raw.power,0,5000),r?.power,safe(a.power,0,5000),v=>fmt(v)+" W");
+ const np=safe(raw.np,0,5000);
+ field(np!==null?"标准化功率（设备）":"标准化功率（计算）",np??r?.np,v=>fmt(v)+" W",np!==null?"device":"derived");
+ prefer("平均踏频",safe(raw.cadence,0,300),r?.cadence,null,v=>fmt(v)+" rpm");
+ prefer("平均心率",safe(raw.heartRate,1,254),r?.hr,safe(a.hr,1,254),v=>fmt(v)+" bpm");
+ // Prior v2 records stored ascent/calories at activity level without source metadata.
+ const ascent=safe(raw.ascent,0,65534),legacyGain=safe(a.gain,0,65534);
+ if(ascent!==null)field("累计爬升",ascent,v=>fmt(v)+" m","device");
+ else if(legacyGain!==null)field("累计爬升",legacyGain,v=>fmt(v)+" m","legacy");
+ else field("累计爬升",r?.gain,v=>fmt(v)+" m","derived");
+ fields.push(["来源",a.source||"—","source"]);
+ if(!finite(r?.speed)){
+  const speed=safe(raw.speed,0,100);
+  if(speed!==null)field("设备均速（原始）",speed*3.6,v=>fmt(v,1)+" km/h","device");
+  else if(finite(a.speed))field("历史均速",safe(a.speed,0,360),v=>fmt(v,1)+" km/h","legacy");
+ }
  return fields;
+}
+function summarySourceNote(fields){
+ const groups=[["device","设备原始"],["derived","独立计算"],["legacy","历史记录"]];
+ const notes=groups.map(([source,label])=>{const names=fields.filter(x=>x[2]===source).map(x=>x[0].replace(/（设备）|（计算）/g,""));return names.length?label+"："+names.join("、"):""}).filter(Boolean);
+ return notes.length?'<p class="helper" style="margin-top:10px">'+notes.join("；")+"。分段按有效移动记录独立计算。</p>":"";
+}
+function summaryCalories(a){
+ const device=safe(a.cyclingRaw?.calories,0,65534),legacy=safe(a.cal,0,65534);
+ return {value:device??legacy,source:device!==null?"device":legacy!==null?"legacy":"unavailable"};
 }
 function replacePanel(){const a=state.manual.find(x=>x.id===state.activityID),panel=document.getElementById("cycling-splits");if(a?.type==="cycle"&&panel)panel.outerHTML=renderSplits(a)}
 function select(k){if(DISTANCES.includes(k)){selectedKm=k;replacePanel()}}
@@ -404,7 +443,7 @@ async function enrich(id=state.activityID,automatic=false){
  finally{if(refreshState.get(id)==="busy")refreshState.delete(id);if(state.overlay!=="activity"||state.activityID!==id)clearActivityStream()}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
-const api={rawChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
+const api={rawChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
 if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
 return api;
 })();

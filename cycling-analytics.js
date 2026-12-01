@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.10; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.11; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -515,24 +515,76 @@ function renderSplits(a,viewMode=mode){
  const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[r.power,r.np,r.cadence,r.hr,r.gain].map(value=>fmt(value)):[timeLabel(r.seconds),fmt(r.speed,1)])]);
  return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 按有效连续30秒窗口计算。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}${training?npNote(data)+elevationNote(data):""}</p>${refresh}</div></section>`;
 }
-function gradeSeries(raw){
- const points=[];
- for(const r of raw?.samples||[]){if(!finite(r[1])||!finite(r[6]))continue;const last=points.at(-1);if(!last||r[1]>last[0])points.push([r[1],r[6]])}
- if(points.length<2)return [];
- const start=points[0][0],end=points.at(-1)[0],result=[];let i=0;
- function altitude(d){while(i+1<points.length&&points[i+1][0]<d)i++;const a=points[i],b=points[i+1];if(!a||!b||d<a[0]||d>b[0]||b[0]-a[0]>100)return null;return a[1]+(b[1]-a[1])*(d-a[0])/(b[0]-a[0])}
- let before=altitude(start);
- const step=100*Math.max(1,Math.ceil((end-start)/100/600));
- for(let d=start+step;d<=end;d+=step){const after=altitude(d);if(finite(before)&&finite(after))result.push([(d-start-step/2)/1000,(after-before)/step*100]);else result.push([(d-start-step/2)/1000,null]);before=after}
- return result;
+// B07: grade only inside continuous observed moving elevation runs.
+function gradeData(raw){
+ const stream=activityStream(raw);
+ if(!stream||stream.timerConflict||stream.distanceMismatch||!stream.reliableTimer&&!stream.sampleFallback)return {points:[],total:null,window:100,covered:0};
+ const total=stream.total*1000,window=100*Math.max(1,Math.ceil((total-1e-6)/60000));
+ const count=Math.min(600,Math.floor((total+1e-7)/window)),points=Array.from({length:count},(_,i)=>[(i+.5)*window/1000,null,-1]);
+ let run=[],runId=-1,covered=0;
+ function flush(){
+  if(!run.length)return;
+  runId++;
+  const samples=[[run[0].start*1000,run[0].alt0]];
+  for(const q of run){
+   const d=q.end*1000;
+   if(d>samples.at(-1)[0]+1e-7)samples.push([d,q.alt1]);
+  }
+  // Symmetric median of up to five samples, never across a stop.
+  const smoothed=samples.map((p,i)=>{
+   const radius=Math.min(2,i,samples.length-1-i);
+   const values=samples.slice(i-radius,i+radius+1).map(v=>v[1]).sort((a,b)=>a-b);
+   return [p[0],values[radius]];
+  });
+  if(smoothed.length>=2){
+   let cursor=0;
+   function altitude(d){
+    while(cursor+1<smoothed.length&&smoothed[cursor+1][0]<d-1e-7)cursor++;
+    const a=smoothed[cursor],b=smoothed[cursor+1];
+    if(Math.abs(d-a[0])<=1e-7)return a[1];
+    if(!b||d<a[0]-1e-7||d>b[0]+1e-7)return null;
+    return a[1]+(b[1]-a[1])*(d-a[0])/(b[0]-a[0]);
+   }
+   const lo=Math.max(0,Math.ceil((smoothed[0][0]-1e-7)/window));
+   const hi=Math.min(count,Math.floor((smoothed.at(-1)[0]+1e-7)/window));
+   for(let k=lo;k<hi;k++){
+    const before=altitude(k*window),after=altitude((k+1)*window);
+    if(finite(before)&&finite(after)){points[k][1]=(after-before)/window*100;points[k][2]=runId;covered+=window}
+   }
+  }
+  run=[];
+ }
+ for(const q of stream.intervals){
+  // Grade needs a valid spatial baseline, unlike accumulated ascent.
+  const valid=q.elevationValid&&q.moving>0&&q.rawMeters>1e-7&&q.rawMeters<=50&&q.uncertainty<=1e-8;
+  if(!valid){flush();continue}
+  if(q.breakBefore||run.length&&Math.abs(run.at(-1).end-q.start)>1e-9)flush();
+  run.push(q);
+ }
+ flush();return {points,total:stream.total,window,covered:total>0?Math.min(1,covered/total):0};
 }
+function gradeSeries(raw){return gradeData(raw).points}
 function gradeChart(a){
- const points=gradeSeries(a.cyclingRaw),valid=points.filter(p=>finite(p[1]));
- if(valid.length<2)return "";
- const xmax=points.at(-1)[0]+(points[1][0]-points[0][0])/2,max=Math.max(2,...valid.map(p=>Math.abs(p[1]))),W=340,H=130,pad=14;
- const x=d=>pad+d/xmax*(W-2*pad),y=g=>H/2-g/max*(H/2-pad);
- let path="",move=true;for(const [d,g] of points){if(!finite(g)){move=true;continue}path+=(move?"M":"L")+x(d).toFixed(1)+","+y(g).toFixed(1)+" ";move=false}
- return `<div class="card p18 section metric-chart"><div class="micro">GRADE · 坡度</div><p class="chart-caption">根据海拔与距离估算 · 非瞬时坡度</p><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="骑行坡度与距离曲线"><line x1="${pad}" x2="${W-pad}" y1="${H/2}" y2="${H/2}" stroke="#ead7e1"/><path d="${path}" fill="none" stroke="#9b87b3" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="chart-labels"><span>0 km · 0% 基准线</span><span>${xmax.toFixed(1)} km</span></div></div>`;
+ const data=gradeData(a.cyclingRaw),points=data.points,valid=points.filter(p=>finite(p[1]));
+ if(!valid.length)return "";
+ const xmax=data.total,W=340,H=154,left=38,right=12,top=12,bottom=24;
+ const maxAbs=valid.reduce((m,p)=>Math.max(m,Math.abs(p[1])),0);
+ const rough=Math.max(1,maxAbs/2),magnitude=10**Math.floor(Math.log10(rough)),step=[1,2,5,10].find(n=>n*magnitude>=rough)*magnitude,max=step*2;
+ const x=d=>left+d/xmax*(W-left-right),y=g=>top+(max-g)/(2*max)*(H-top-bottom);
+ const ticks=[-max,-step,0,step,max];
+ const grid=ticks.map(v=>'<line x1="'+left+'" x2="'+(W-right)+'" y1="'+y(v).toFixed(1)+'" y2="'+y(v).toFixed(1)+'" stroke="currentColor" opacity="'+(v===0?.28:.1)+'"/><text x="'+(left-5)+'" y="'+(y(v)+3).toFixed(1)+'" text-anchor="end" fill="currentColor" opacity=".7" font-size="9">'+(v>0?"+":"")+fmt(v,0)+'%</text>').join("");
+ let path="",dots="",previous=null;
+ for(let i=0;i<points.length;i++){
+  const [d,g,run]=points[i];
+  if(!finite(g)){previous=null;continue}
+  const px=x(d).toFixed(1),py=y(g).toFixed(1),start=run!==previous;
+  path+=(start?"M":"L")+px+","+py+" ";
+  if(start&&(!finite(points[i+1]?.[1])||points[i+1]?.[2]!==run))dots+='<circle cx="'+px+'" cy="'+py+'" r="2" fill="#9b87b3"/>';
+  previous=run;
+ }
+ const lo=Math.min(...valid.map(p=>p[1])),hi=Math.max(...valid.map(p=>p[1]));
+ const caption=data.window+" m 距离窗口平均坡度 · 范围 "+fmt(lo,1)+"%–"+fmt(hi,1)+"%"+(data.covered<.9999?" · 有效窗口覆盖 "+fmt(data.covered*100,0)+"%":"");
+ return '<div class="card p18 section metric-chart"><div class="micro">GRADE · 坡度</div><p class="chart-caption">'+caption+'</p><svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="骑行坡度与距离曲线">'+grid+'<path d="'+path.trim()+'" fill="none" stroke="#9b87b3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'+dots+'<text x="'+left+'" y="'+(H-6)+'" font-size="10" fill="currentColor">0 km</text><text x="'+(W-right)+'" y="'+(H-6)+'" font-size="10" text-anchor="end" fill="currentColor">'+xmax.toFixed(2)+' km</text></svg><p class="helper">根据海拔和有效移动距离估算，非瞬时坡度；不跨暂停或海拔缺失区间。</p></div>';
 }
 // Source priority is per metric: FIT session, independently calculated,
 // or explicitly labelled legacy value. Never treat arbitrary legacy aggregates as FIT.
@@ -608,7 +660,7 @@ async function enrich(id=state.activityID,automatic=false){
  finally{if(refreshState.get(id)==="busy")refreshState.delete(id);if(state.overlay!=="activity"||state.activityID!==id)clearActivityStream()}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
-const api={rawChart,extremaSeries,metricChartSeries,metricChart,movingChartTimeline,chartAxisControl,setChartAxis,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
+const api={rawChart,extremaSeries,metricChartSeries,metricChart,movingChartTimeline,chartAxisControl,setChartAxis,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeData,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
 if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";chartAxis="moving";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
 return api;
 })();

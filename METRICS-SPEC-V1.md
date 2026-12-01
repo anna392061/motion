@@ -1,5 +1,5 @@
 # MOTION. Metrics Specification V1.0 — working baseline
-Status: Personal RC9 B05 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
+Status: Personal RC10 B06 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
 
 ## Metric contracts
 | Metric | Source and policy |
@@ -53,3 +53,7 @@ Real benchmark pending: compare same original FIT against Garmin session NP, Str
 ## B05 chart discontinuities
 - Assign run identifiers before chart sampling. Break at FIT timer state changes, missing or invalid values in the specific sensor channel, or raw timestamp gaps above 10 seconds. Preserve actual recorded zeros and observed paused samples in separate timer-state runs. No interpolation across missing observations; one sensor dropout does not erase other channels. The 10-second threshold is a provisional chart policy, not proof of a sensor dropout. Legacy series use max(10 seconds, three times median positive timestamp step), with historical limitations disclosed.
 - Retain elapsed-record timestamp axis and full observed min/max. Keep run endpoints and global extrema within the 380-point budget where possible; highly fragmented records can omit runs, explicitly disclosed. SVG starts a new subpath for each run and uses dots for isolated observations. No changes to metric calculations, database or original FIT. Moving-time axis and grade visualization remain B06/B07 work.
+
+## B06 chart time axes
+- One activity-level control defaults to moving time. Five sensor charts share the accepted movement stream; grade remains distance-based. Original observed timestamps and run IDs are preserved in elapsed view. Moving view removes stationary and timer-paused durations without joining runs; actual samples at unambiguous moving interval endpoints are mapped, mixed/uncertain intervals retain calculated duration without invented sample positions. Range refers to selected view. Sensor gaps and valid zeros remain distinct.
+- Unavailable/conflicting moving evidence disables moving mode. When device elapsed differs from observed span, label recorded span rather than invent edge timestamps. Switch replaces chart nodes and control only, without recreating the map or resetting split selection. No persistence changes. Tests cover pause/resume, stationary intervals, sensor gaps, fallback, shared duration and immutability.

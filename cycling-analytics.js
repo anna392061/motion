@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.9; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.10; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -129,7 +129,43 @@ function sampleChartRuns(points,limit=380){
  if(room>=4)for(const p of extremaSeries(indexed,room))required.add(p[0]);
  return [...required].sort((a,b)=>a-b).map(i=>points[i].slice());
 }
-function metricChartSeries(a,key){
+// B06: chart-only projection using accepted moving-time analysis.
+let chartAxis="moving";
+function movingChartTimeline(a){
+ const raw=a?.cyclingRaw,stream=activityStream(raw);
+ if(!stream)return null;
+ if(Object.prototype.hasOwnProperty.call(streamCache,"chartTimeline"))return streamCache.chartTimeline;
+ const result=displayAnalysis(raw,5)?.overall;
+ if(!finite(result?.moving)||result.moving<=0||result.quality?.movingTime?.status==="conflicting"){
+  streamCache.chartTimeline=null;return null;
+ }
+ const positions=new Map();let duration=0,run=-1,continuing=false,previousEnd=null,unmapped=0;
+ for(const q of stream.intervals){
+  const dt=q.t1-q.t0,move=q.moving||0;
+  const pure=move>0&&q.paused<=1e-8&&!q.unknown&&q.uncertainty<=1e-8&&Math.abs(move-dt)<=1e-8;
+  if(pure){
+   if(!continuing||previousEnd!==q.t0)run++;
+   positions.set(q.t0,[duration,run]);positions.set(q.t1,[duration+move,run]);
+   continuing=true;
+  }else{continuing=false;unmapped+=move}
+  duration+=move;previousEnd=q.t1;
+ }
+ const timeline=positions.size>=2&&Math.abs(duration-result.moving)<.01?{positions,duration,unmapped,estimated:result.quality?.movingTime?.status!=="verified"}:null;
+ streamCache.chartTimeline=timeline;return timeline;
+}
+function projectMovingChart(result,timeline){
+ let run=-1,previousSource=null,previousMotion=null,broken=true,low=Infinity,high=-Infinity;
+ const points=[];
+ for(const p of result.points){
+  const position=timeline.positions.get(p[0]);
+  if(!position){broken=true;continue}
+  if(broken||p[2]!==previousSource||position[1]!==previousMotion)run++;
+  points.push([position[0],p[1],run]);low=Math.min(low,p[1]);high=Math.max(high,p[1]);
+  previousSource=p[2];previousMotion=position[1];broken=false;
+ }
+ return {points,runCount:run+1,min:points.length?low:null,max:points.length?high:null,xMin:0,xMax:timeline.duration};
+}
+function metricChartSeries(a,key,axis="elapsed"){
  const def=CHART_FIELDS[key];if(!def)return {points:[],source:"unavailable"};
  const [index,legacy,scale,min,max]=def,raw=a?.cyclingRaw?.samples;
  const hasRaw=Array.isArray(raw)&&raw.length>0;
@@ -142,15 +178,24 @@ function metricChartSeries(a,key){
   const steps=times.slice(1).map((t,i)=>t-times[i]).filter(t=>t>0).sort((a,b)=>a-b);
   if(steps.length)gap=Math.max(MAX_GAP,steps[Math.floor(steps.length/2)]*3);
  }
- const result=chartRuns(rows,hasRaw?index:1,scale,min,max,hasRaw?a.cyclingRaw.events:[],gap);
+ let result=chartRuns(rows,hasRaw?index:1,scale,min,max,hasRaw?a.cyclingRaw.events:[],gap);
+ const timeline=axis==="moving"&&hasRaw?movingChartTimeline(a):null;
+ if(timeline)result=projectMovingChart(result,timeline);
  const points=sampleChartRuns(result.points);
- return {points,source:hasRaw?"raw":"legacy",count:result.points.length,min:result.min,max:result.max,xMin:result.xMin,xMax:result.xMax,runCount:result.runCount,shownRuns:new Set(points.map(p=>p[2])).size,gapThreshold:gap};
+ const span=hasRaw&&finite(result.xMin)&&finite(result.xMax)?result.xMax-result.xMin:null;
+ const elapsedMatches=hasRaw&&finite(a.cyclingRaw.elapsed)&&finite(span)&&Math.abs(a.cyclingRaw.elapsed-span)<.01;
+ return {points,source:hasRaw?"raw":"legacy",count:result.points.length,min:result.min,max:result.max,xMin:result.xMin,xMax:result.xMax,runCount:result.runCount,shownRuns:new Set(points.map(p=>p[2])).size,gapThreshold:gap,axis:timeline?"moving":"elapsed",elapsedMatches,estimated:!!timeline?.estimated,unmapped:timeline?.unmapped||0};
 }
-function metricChart(a,key,title,unit,color="#b96182"){
- const data=metricChartSeries(a,key);if(!data.points.length)return "";
+function metricChart(a,key,title,unit,color="#b96182",axis=chartAxis){
+ const data=metricChartSeries(a,key,axis);
+ const wrap=html=>'<div data-motion-chart="'+key+'">'+html+'</div>';
+ if(!data.points.length)return wrap("");
  const digits=key==="speed"?1:0;
  let caption=(data.source==="raw"?"原始记录范围 ":"历史采样范围 ")+fmt(data.min,digits)+"–"+fmt(data.max,digits)+" "+unit;
+ if(data.axis==="moving")caption="移动时段"+caption.replace("原始记录范围 ","采样范围 ");
  if(data.runCount>1)caption+=" · 记录间断处不连线";
+ if(data.unmapped>0)caption+=" · 部分移动区间位置不确定，未绘制";
+ if(data.estimated&&data.axis==="moving")caption+=" · 移动时间估算";
  if(data.source==="legacy")caption+=" · 历史采样，暂停信息可能不完整";
  if(data.shownRuns<data.runCount)caption+=" · 部分零散区间未绘制";
  const W=340,H=130,m=14,range=data.max-data.min,pad=range?range*.15:Math.max(.5,Math.abs(data.min)*.02);
@@ -164,7 +209,26 @@ function metricChart(a,key,title,unit,color="#b96182"){
   if(start&&data.points[i+1]?.[2]!==p[2])dots+='<circle cx="'+x+'" cy="'+y+'" r="1.8" fill="'+color+'"/>';
   previous=p[2];
  }
- return '<div class="card p18 section metric-chart"><div class="micro">'+title+'</div><p class="chart-caption">'+caption+'</p><svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+title+'真实数据曲线"><line x1="'+m+'" x2="'+(W-m)+'" y1="'+(H-m)+'" y2="'+(H-m)+'" stroke="#ead7e1"/><path d="'+path.trim()+'" fill="none" stroke="'+color+'" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>'+dots+'</svg><div class="chart-labels"><span>开始</span><span>记录跨度 '+timeLabel(data.xMax-data.xMin)+'</span></div></div>';
+ return wrap('<div class="card p18 section metric-chart"><div class="micro">'+title+'</div><p class="chart-caption">'+caption+'</p><svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+title+'真实数据曲线"><line x1="'+m+'" x2="'+(W-m)+'" y1="'+(H-m)+'" y2="'+(H-m)+'" stroke="#ead7e1"/><path d="'+path.trim()+'" fill="none" stroke="'+color+'" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>'+dots+'</svg><div class="chart-labels"><span>开始</span><span>'+(data.axis==="moving"?"移动时间":data.elapsedMatches?"总耗时":"记录跨度")+' '+timeLabel(data.xMax-data.xMin)+'</span></div></div>');
+}
+const CHART_DISPLAY={speed:["SPEED · 速度","km/h","#c57741"],power:["POWER · 功率","W","#a67b60"],cadence:["CYCLING CADENCE · 踏频","rpm","#a27f5f"],heartRate:["HEART RATE · 心率","bpm","#b96182"],elevation:["ELEVATION · 海拔","m","#9b87b3"]};
+function chartAxisControl(a,axis=chartAxis){
+ const available=!!movingChartTimeline(a),effective=available&&axis==="moving"?"moving":"elapsed";
+ const label=available?"移动时间排除停车与暂停；总耗时保留原始记录间隔。":"移动时间依据不足，仅展示记录跨度。";
+ return '<section class="section" id="cycling-chart-axis"><div class="spread"><h2 class="section-title">图表时间轴</h2></div><div class="filter-line" style="margin:10px 0;gap:6px;flex-wrap:wrap"><button class="pill '+(effective==="moving"?"active":"")+'" aria-pressed="'+(effective==="moving")+'" '+(available?'onclick="MOTIONCycling.setChartAxis(\'moving\')"':'disabled')+'>移动时间</button><button class="pill '+(effective==="elapsed"?"active":"")+'" aria-pressed="'+(effective==="elapsed")+'" onclick="MOTIONCycling.setChartAxis(\'elapsed\')">总耗时</button></div><p class="helper">'+label+' 坡度图保持距离轴。</p></section>';
+}
+function setChartAxis(axis){
+ if(!["moving","elapsed"].includes(axis)||state.overlay!=="activity")return;
+ const a=state.manual.find(x=>x.id===state.activityID);
+ if(a?.type!=="cycle"||axis==="moving"&&!movingChartTimeline(a))return;
+ if(chartAxis===axis)return;
+ chartAxis=axis;
+ const control=document.getElementById("cycling-chart-axis");
+ if(control)control.outerHTML=chartAxisControl(a);
+ for(const node of document.querySelectorAll("[data-motion-chart]")){
+  const key=node.getAttribute("data-motion-chart"),display=CHART_DISPLAY[key];
+  if(display)node.outerHTML=metricChart(a,key,...display);
+ }
 }
 // Calculate elevation once across continuous observed movement runs.
 function assignElevationGain(intervals){
@@ -544,7 +608,7 @@ async function enrich(id=state.activityID,automatic=false){
  finally{if(refreshState.get(id)==="busy")refreshState.delete(id);if(state.overlay!=="activity"||state.activityID!==id)clearActivityStream()}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
-const api={rawChart,extremaSeries,metricChartSeries,metricChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
-if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
+const api={rawChart,extremaSeries,metricChartSeries,metricChart,movingChartTimeline,chartAxisControl,setChartAxis,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
+if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";chartAxis="moving";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
 return api;
 })();

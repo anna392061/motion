@@ -349,5 +349,36 @@ const count=(function runTests(api){
  test(single.includes("<circle")&&!single.includes("NaN"),"single observed sample rendered as dot");
  const stable=JSON.stringify(large);api.metricChart(large,"power","POWER","W");test(stable===JSON.stringify(large),"no mutation");
  }
+ // B06: shared moving time, gaps and fallback.
+ {
+ const samples=Array.from({length:101},(_,i)=>[i,(i<=40?i:i<=60?40:i-20)*10,i>40&&i<60?0:10,i>40&&i<60?999:i===10?0:100,80,120,20]);
+ const raw={samples,timer:80,elapsed:100,events:[{t:0,action:"start"},{t:40,action:"stop"},{t:60,action:"start"},{t:100,action:"stop"}]};
+ const a={type:"cycle",cyclingRaw:raw};
+ const move=api.metricChartSeries(a,"power","moving"),elapsed=api.metricChartSeries(a,"power","elapsed");
+ test(move.axis==="moving"&&near(move.xMax,80)&&near(move.xMax,api.analyze(raw,5).overall.moving),"moving chart uses same moving duration");
+ test(elapsed.axis==="elapsed"&&elapsed.xMax===100&&elapsed.elapsedMatches,"elapsed chart retains full recorded span");
+ test(move.max===100&&elapsed.max===999&&move.min===0,"exclude paused power only from moving chart; coasting zero retained");
+ const edge=move.points.filter(p=>p[0]===40);
+ test(edge.length===2&&edge[0][2]!==edge[1][2],"compressed pause retains separate runs");
+ for(const key of ["speed","cadence","heartRate","elevation"])test(api.metricChartSeries(a,key,"moving").xMax===move.xMax,"shared moving axis "+key);
+ test(api.metricChart(a,"power","POWER","W").includes("移动时间 1:20"),"default UI moving axis");
+ test(api.metricChart(a,"power","POWER","W","#123456","elapsed").includes("总耗时 1:40"),"elapsed UI labels known session duration");
+ const stationary={...raw,events:[{t:0,action:"start"},{t:100,action:"stop"}],timer:100};
+ test(api.metricChartSeries({cyclingRaw:stationary},"power","moving").xMax===80,"manual stationary time excluded");
+ const dropout={...raw,samples:samples.map(x=>x[0]===20?[...x.slice(0,3),null,...x.slice(4)]:x)};
+ const dr=api.metricChartSeries({cyclingRaw:dropout},"power","moving");
+ const l=dr.points.find(p=>p[0]===19),r=dr.points.find(p=>p[0]===21);
+ test(dr.runCount===move.runCount+1&&l&&r&&l[2]!==r[2],"moving sensor gap retained");
+ test(api.metricChartSeries({cyclingRaw:dropout},"speed","moving").runCount===api.metricChartSeries(a,"speed","moving").runCount,"channel-specific dropout remains isolated");
+ const legacy={type:"cycle",powerSeries:[[0,1],[30,3]]};
+ test(api.metricChartSeries(legacy,"power","moving").axis==="elapsed"&&api.chartAxisControl(legacy).includes("disabled"),"legacy fallback without invented time axis");
+ const conflict={...raw,timer:5};
+ test(api.metricChartSeries({cyclingRaw:conflict},"power","moving").axis==="elapsed","timer conflict falls back");
+ const extended={...raw,elapsed:120};
+ test(api.metricChart({cyclingRaw:extended},"power","POWER","W","#123456","elapsed").includes("记录跨度 1:40"),"unknown activity edges not invented");
+ const before=JSON.stringify(raw);api.metricChartSeries(a,"power","elapsed");api.metricChartSeries(a,"power","moving");test(before===JSON.stringify(raw),"axis switch read-only");
+ test(api.chartAxisControl(a).includes('aria-pressed="true"')&&api.chartAxisControl(a).includes("移动时间"),"one shared axis control");
+ api.clearActivityStream();
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.11; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.12; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -222,6 +222,7 @@ function setChartAxis(axis){
  const a=state.manual.find(x=>x.id===state.activityID);
  if(a?.type!=="cycle"||axis==="moving"&&!movingChartTimeline(a))return;
  if(chartAxis===axis)return;
+ const diag=typeof window!=="undefined"?window.MOTIONDiagnostics:null,mark=diag?.begin("chart-axis-switch");
  chartAxis=axis;
  const control=document.getElementById("cycling-chart-axis");
  if(control)control.outerHTML=chartAxisControl(a);
@@ -229,6 +230,7 @@ function setChartAxis(axis){
   const key=node.getAttribute("data-motion-chart"),display=CHART_DISPLAY[key];
   if(display)node.outerHTML=metricChart(a,key,...display);
  }
+ diag?.end(mark,a.cyclingRaw?.samples?.length);
 }
 // Calculate elevation once across continuous observed movement runs.
 function assignElevationGain(intervals){
@@ -348,14 +350,16 @@ function activityStream(raw){
  if(!raw){clearActivityStream();return null}
  const signature=[raw.samples,raw.samples?.length,raw.events,raw.events?.length,raw.timer,raw.elapsed,raw.distance];
  if(streamCache?.raw===raw&&signature.every((v,i)=>Object.is(v,streamCache.signature[i])))return streamCache.stream;
+ const diag=typeof window!=="undefined"?window.MOTIONDiagnostics:null,mark=diag?.begin("cycling-stream");
  const stream=buildActivityStream(raw);
+ diag?.end(mark,raw.samples?.length);
  streamCache={raw,signature,stream,analyses:new Map()};return stream;
 }
 // Keep at most four compact results for the current record; public analysis
 // stays fresh so callers cannot mutate the internal cached display data.
 function displayAnalysis(raw,km){
  const stream=activityStream(raw);if(!stream||!DISTANCES.includes(km))return null;
- if(!streamCache.analyses.has(km))streamCache.analyses.set(km,analyzeStream(stream,km));
+ if(!streamCache.analyses.has(km)){const diag=typeof window!=="undefined"?window.MOTIONDiagnostics:null,mark=diag?.begin("cycling-splits");streamCache.analyses.set(km,analyzeStream(stream,km));diag?.end(mark,raw.samples?.length)}
  return streamCache.analyses.get(km);
 }
 function speedChartSeries(a){

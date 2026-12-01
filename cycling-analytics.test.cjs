@@ -380,5 +380,34 @@ const count=(function runTests(api){
  test(api.chartAxisControl(a).includes('aria-pressed="true"')&&api.chartAxisControl(a).includes("移动时间"),"one shared axis control");
  api.clearActivityStream();
  }
+ // B07: grade uses continuous valid distance windows and no fabricated slope.
+ {
+ const route=(n,alt,step=10)=>({samples:Array.from({length:n+1},(_,i)=>[i,i*step,step,100,80,120,alt(i)]),timer:n,events:[{t:0,action:"start"},{t:n,action:"stop"}]});
+ const up=route(100,i=>20+i*.5),down=route(100,i=>20-i*.8);
+ test(api.gradeSeries(up).length===10&&api.gradeSeries(up).every(p=>near(p[1],5)),"linear uphill preserved");
+ test(api.gradeSeries(down).length===10&&api.gradeSeries(down).every(p=>near(p[1],-8)),"signed downhill preserved");
+ const flat=route(100,i=>20+(i===42?30:0));
+ test(api.gradeSeries(flat).every(p=>p[1]===0),"isolated altitude spike removed");
+ const missing=route(100,i=>i===45?null:20);
+ const gaps=api.gradeData(missing);
+ test(gaps.points[4][1]===null&&gaps.points[3][1]===0&&gaps.points[5][1]===0,"missing altitude window blank not zero");
+ const pause={samples:Array.from({length:121},(_,i)=>[i,(i<=50?i:i<=70?50:i-20)*10,i>50&&i<70?0:10,100,80,120,i<60?20:70]),timer:100,events:[{t:0,action:"start"},{t:50,action:"stop"},{t:70,action:"start"},{t:120,action:"stop"}]};
+ const paused=api.gradeData(pause);
+ test(near(paused.total,1)&&paused.points.every(p=>p[1]===0)&&paused.points[4][2]!==paused.points[5][2],"pause altitude offset not counted; runs remain separate");
+ const html=api.gradeChart({cyclingRaw:pause});
+ test(html.includes("100 m 距离窗口")&&html.includes("0%")&&/d="M[^"]*M/.test(html),"grade ticks and separate SVG subpaths");
+ const sp=route(100,i=>20+i*.5);sp.samples=sp.samples.filter(x=>x[0]!==45&&x[0]!==46&&x[0]!==47&&x[0]!==48&&x[0]!==49);
+ test(api.gradeData(sp).points[4][1]===null,"greater-than-50m gap not bridged");
+ const noAlt=route(100,()=>null);
+ test(api.gradeSeries(noAlt).length===10&&api.gradeSeries(noAlt).every(p=>p[1]===null)&&api.gradeChart({cyclingRaw:noAlt})==="","no altitude no grade chart");
+ const short=route(5,i=>i);
+ test(api.gradeSeries(short).length===0,"less than full window no invented grade");
+ const single=api.gradeChart({cyclingRaw:route(10,i=>i*.4)});
+ test(single.includes("<circle")&&single.includes("范围 4.0%–4.0%")&&single.includes(">0%</text>")&&!single.includes("NaN"),"single valid window dot and ticks");
+ const long=api.gradeData(route(20000,i=>i*.5));
+ test(long.points.length===500&&long.window===400&&long.points.every(p=>near(p[1],5)),"long ride bounded adaptive distance window");
+ const conflict={...up,timer:2};test(api.gradeSeries(conflict).length===0,"timer conflict no grade");
+ const snapshot=JSON.stringify(up);api.gradeChart({cyclingRaw:up});test(snapshot===JSON.stringify(up),"grade read-only");
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

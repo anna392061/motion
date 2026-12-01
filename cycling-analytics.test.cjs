@@ -314,5 +314,40 @@ const count=(function runTests(api){
  test(veryLong.length<=380&&veryLong.some(p=>p[1]===1000),"12-hour chart bounded and peak preserved");
  test(api.extremaSeries(Array.from({length:500},(_,i)=>[i,i%3]),20).length<=20,"custom budget respected");
  }
+ // B05: breaks assigned before sampling, timer transitions and per-channel gaps.
+ {
+ const mk=(time,power=80,speed=7)=>[time,time*7,speed,power,80,120,20];
+ const raw={samples:[mk(0),mk(1),mk(2),mk(20),mk(21)],events:[{t:0,action:"start"},{t:3,action:"stop"},{t:19,action:"start"}]};
+ const paused=api.metricChartSeries({cyclingRaw:raw},"power");
+ test(paused.runCount===2&&paused.points[2][2]!==paused.points[3][2],"pause without records breaks path");
+ const recorded={samples:[mk(0),mk(1),mk(2,0,0),mk(3,0,0),mk(4),mk(5)],events:[{t:2,action:"stop"},{t:4,action:"start"}]};
+ const actual=api.metricChartSeries({cyclingRaw:recorded},"speed");
+ test(actual.runCount===3&&actual.points.filter(p=>p[1]===0).length===2,"observed pause zeros preserved in separate run");
+ const stationary=api.metricChartSeries({cyclingRaw:{samples:recorded.samples}},"speed");
+ test(stationary.runCount===1&&stationary.min===0,"recorded stationary speed is not a missing sample");
+ const sensor={cyclingRaw:{samples:[mk(0),mk(1),mk(2,null),mk(3,0),mk(4)]}};
+ const broken=api.metricChartSeries(sensor,"power");
+ test(broken.runCount===2&&broken.count===4&&broken.points.some(p=>p[1]===0),"missing power breaks only power channel; zero retained");
+ test(api.metricChartSeries(sensor,"speed").runCount===1,"power dropout does not break observed speed");
+ test(api.metricChartSeries({cyclingRaw:{samples:[mk(0),mk(5),mk(10)]}},"power").runCount===1,"normal irregular intervals retained");
+ test(api.metricChartSeries({cyclingRaw:{samples:[mk(0),mk(5),mk(16)]}},"power").runCount===2,"long raw gap disconnected without timer event");
+ const eventsInside={cyclingRaw:{samples:[mk(0),mk(5),mk(6)],events:[{t:2,action:"stop"},{t:4,action:"start"}]}};
+ test(api.metricChartSeries(eventsInside,"power").runCount===2,"stop and start between adjacent samples break path");
+ const legacy=api.metricChartSeries({powerSeries:[[0,75],[15,80],[30,90],[45,70],[180,85],[195,80]]},"power");
+ test(legacy.runCount===2&&legacy.gapThreshold===45&&legacy.source==="legacy","legacy gaps account for historical decimation");
+ const large={cyclingRaw:{samples:Array.from({length:4604},(_,i)=>mk(i,i===137?386:i===2000?null:i===311?0:75))}};
+ const sampled=api.metricChartSeries(large,"power");
+ test(sampled.points.length<=380&&sampled.runCount===2&&sampled.shownRuns===2,"global budget across runs");
+ test(sampled.points.some(p=>p[0]===1999)&&sampled.points.some(p=>p[0]===2001),"gap endpoints survive sampling");
+ test(sampled.min===0&&sampled.max===386&&sampled.points.some(p=>p[1]===386),"global extremes survive gap sampling");
+ const fragmented=api.metricChartSeries({cyclingRaw:{samples:Array.from({length:1600},(_,i)=>mk(i,i%2===0?i===136?386:75:null))}},"power");
+ test(fragmented.points.length<=380&&fragmented.runCount===800&&fragmented.shownRuns<800,"fragmented chart stays bounded");
+ test(fragmented.points.some(p=>p[1]===386)&&fragmented.points.every((p,i)=>i===0||p[2]!==fragmented.points[i-1][2]),"fragmented peak retained without false connections");
+ const svg=api.metricChart(sensor,"power","POWER","W");
+ test(svg.includes("记录间断处不连线")&&/d="M[^"]*M/.test(svg)&&!svg.includes("NaN"),"SVG contains distinct subpaths");
+ const single=api.metricChart({cyclingRaw:{samples:[mk(0,null),mk(1,100),mk(2,null)]}},"power","POWER","W");
+ test(single.includes("<circle")&&!single.includes("NaN"),"single observed sample rendered as dot");
+ const stable=JSON.stringify(large);api.metricChart(large,"power","POWER","W");test(stable===JSON.stringify(large),"no mutation");
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

@@ -276,6 +276,12 @@ function mergeImportedDetail(row,incoming,policy,baseline=null){
  if(!fields)throw activityConflict();
  const updated={...row};let changed=false;
  const sameSource=!row.sourceKey||!incoming.sourceKey||row.sourceKey===incoming.sourceKey;
+ // Treat malformed/downgraded raw refresh as a no-op for the entire
+ // incoming detail bundle; otherwise associated series could disagree.
+ if(['fit','sync'].includes(policy)&&row.cyclingRaw?.samples?.length&&incoming.cyclingRaw){
+  const raw=incoming.cyclingRaw;
+  if(!Array.isArray(raw.samples)||!raw.samples.length||!Number.isFinite(raw.version)||Number.isFinite(row.cyclingRaw.version)&&raw.version<row.cyclingRaw.version)return row;
+ }
  for(const k of fields){
   let value=incoming[k];if(!hasData(value))continue;
   const vacant=!hasData(row[k]),replace=policy==='fit'||policy==='sync'&&(k==='routePoints'||k==='routeTimedPoints'||k==='cyclingRaw'||k==='splits'||k.endsWith('Series')||row[k]===0||incoming.type==='cycle'&&['duration','minutes','distance','speed','power'].includes(k));
@@ -328,7 +334,7 @@ async function addActivity(item){
   return {insert:[item]};
  });
  publishCanonicalRows(change);
- if(duplicate&&!state.manual.some(x=>x.id===duplicate.id))state.manual.push(duplicate);
+ if(duplicate&&!change.put.length)publishCanonicalRows({put:[duplicate],insert:[]});
  return duplicate?'duplicate':'added';
 }
 async function updateActivitySport(){const a=state.manual.find(a=>a.id===state.activityID),field=document.getElementById('activity-type');if(!a||!field)return;const set={type:field.value},expect={type:a.type,linkedManualId:a.linkedManualId,linkedWatchId:a.linkedWatchId};if(a.distance){const m=a.minutes/a.distance;set.pace=Math.floor(m)+':'+String(Math.round((m%1)*60)).padStart(2,'0');set.speed=Number((a.distance/(a.minutes/60)).toFixed(1));Object.assign(expect,{distance:a.distance,minutes:a.minutes,pace:a.pace,speed:a.speed})}try{await patchVisibleActivities([{id:a.id,set,remove:[],expect}])}catch(e){toast(e.message);return}if(state.overlay==='activity'&&state.activityID===a.id)showOverlay();toast('已修改运动类型')}

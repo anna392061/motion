@@ -62,7 +62,7 @@ const count=(function runTests(api){
  test(near(fallback.overall.seconds,1200)&&near(fallback.overall.speed,36),"fallback excludes observed stop");
  test(fallback.overall.estimated&&fallback.rows.every(r=>r.estimated),"all fallback moving estimates labelled");
  test(fallback.overall.timer===null&&fallback.overall.stopped===null&&fallback.overall.np===null,"no invented timer, stop total or NP");
- test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("≈"),"fallback estimate shown in UI");
+ test(!api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("≈"),"no approximation glyph in basic table");
  test(api.analyze({...fallbackRaw,timer:1100},5).overall.seconds===null,"contradictory timer still rejected");
  test(api.analyze({...fallbackRaw,elapsed:1400},5).overall.seconds===null,"unobserved activity edges rejected");
  test(api.analyze({...fallbackRaw,distance:11000},5).overall.seconds===null,"fallback still rejects session distance mismatch");
@@ -174,8 +174,8 @@ const count=(function runTests(api){
  test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("含估算值"),"estimate visible in existing helper");
  test(!api.renderSplits({type:"cycle",cyclingRaw:raw}).includes("数据质量："),"clean results no extra status");
  test(api.summaryFields({type:"cycle",cyclingRaw:fallbackRaw,minutes:20}).some(x=>x[0]==="历史记录时长"),"unknown timer not mislabeled");
- test(api.summaryFields({type:"cycle",cyclingRaw:estimated?fallbackRaw:raw}).find(x=>x[0]==="移动时间")[1].startsWith("≈"),"summary estimated movement labelled");
- test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])}}).find(x=>x[0]==="平均功率")[1]==="≈100 W","summary partial sensor coverage labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:estimated?fallbackRaw:raw}).find(x=>x[0]==="移动时间")[1].match(/^\d+:\d{2}(?::\d{2})?$/),"summary estimated movement numeric only");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])}}).find(x=>x[0]==="平均功率")[1]==="100 W","summary partial sensor coverage numeric only");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...pause,elapsed:1000}}).some(x=>x[0]==="记录跨度（设备总耗时冲突）"),"elapsed conflict summary labelled");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,timer:3400}}).some(x=>x[0]==="设备计时（冲突）"),"timer conflict summary labelled");
 
@@ -199,5 +199,13 @@ const count=(function runTests(api){
  test(!api.renderSplits(restored).includes(">999.0<"),"public analysis cannot poison display cache");
  api.clearActivityStream();test(api.summaryFields(restored).find(x=>x[0]==="移动时间")[1]==="20:00","reopen after cache release");
  test(api.needsRefresh({type:"run",sourceKey:"garmin:12"})===false,"running untouched by cycling migration");
+ const shortNP=api.renderSplits({type:"cycle",cyclingRaw:raw},"training");
+ test(!shortNP.includes("≈")&&shortNP.includes("移动时间不足10分钟"),"training no glyph and short NP explained");
+ const sparseRaw={...raw,samples:raw.samples.filter((_,i)=>i%5===0).map(x=>[x[0],x[1]/2,x[2]/2,...x.slice(3)])};
+ const sparseNP=api.renderSplits({type:"cycle",cyclingRaw:sparseRaw},"training");
+ test(sparseNP.includes("功率采样不足或不连续"),"sparse NP explained");
+ test(!api.summaryFields({type:"cycle",cyclingRaw:fallbackRaw}).some(x=>x[1].includes("≈")),"summary has no approximation glyph");
+ test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw},"training").includes("计时依据不足"),"missing timer NP explained");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...sparseRaw,np:96}}).some(x=>x[0]==="设备 NP（原始）"&&x[1]==="96 W"),"device NP retained separately");
  return count;
 })(api);console.log(count+' cycling assertions passed');

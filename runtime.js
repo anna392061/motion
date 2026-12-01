@@ -84,7 +84,7 @@ async function removeSavedActivity(id){await writeActivityBatch({remove:[id]})}
 async function clearActivities(){await writeActivityBatch({clear:true})}
 async function hydrate(){
  state.manual=await listSavedActivities();render();
- if('serviceWorker' in navigator && window.location.protocol==='https:'){try{await navigator.serviceWorker.register('./sw.js',{scope:'./'})}catch(e){console.warn('Service worker:',e)}}
+ if('serviceWorker' in navigator && window.location.protocol==='https:'){void navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(e=>console.warn('Service worker:',e))}
 }
 function getStart(a){return new Date(a.start || a.date+'T12:00:00').getTime()}
 function hasDuplicate(candidate){const exact=state.manual.find(a=>a.sourceKey&&candidate.sourceKey&&a.sourceKey===candidate.sourceKey);if(exact)return exact;
@@ -285,7 +285,30 @@ function routeMapHtml(a){if(!a.routePoints||a.routePoints.length<2)return `<div 
 // Art-map mode: render real GPS points over a quiet vector basemap, never an invented illustration.
 // If MapLibre or vector tiles are unavailable, preserve the lightweight Leaflet / SVG fallback.
 let routeMapInstance=null;
-function initializeRouteMap(){
+// External maps are optional. Never load their scripts or styles on the home screen.
+const mapAssetLoads=new Map();
+function loadMapAsset(url,kind){
+ if(mapAssetLoads.has(url))return mapAssetLoads.get(url);
+ const promise=new Promise(resolve=>{
+  const node=document.createElement(kind==='style'?'link':'script');
+  if(kind==='style'){node.rel='stylesheet';node.href=url}else{node.src=url;node.async=true}
+  let settled=false;
+  const done=ok=>{if(settled)return;settled=true;clearTimeout(timer);node.onload=node.onerror=null;if(!ok)node.remove();resolve(ok)};
+  const timer=setTimeout(()=>done(false),5000);
+  node.onload=()=>done(true);node.onerror=()=>done(false);document.head.appendChild(node);
+ });
+ mapAssetLoads.set(url,promise);
+ promise.then(ok=>{if(!ok&&mapAssetLoads.get(url)===promise)mapAssetLoads.delete(url)});
+ return promise;
+}
+async function loadRouteMapLibrary(kind){
+ const vector=kind==='vector';
+ const root=vector?'https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/':'https://unpkg.com/leaflet@1.9.4/dist/';
+ const name=vector?'maplibre-gl':'leaflet';
+ const [css,script]=await Promise.all([loadMapAsset(root+name+'.css','style'),(vector?window.maplibregl:window.L)?Promise.resolve(true):loadMapAsset(root+name+'.js','script')]);
+ return css&&script&&!!(vector?window.maplibregl:window.L);
+}
+async function initializeRouteMap(){
  const el=document.getElementById('map-canvas'),fallback=document.getElementById('map-fallback');
  const act=state.manual.find(a=>a.id===state.activityID);
  if(routeMapInstance){try{routeMapInstance.remove()}catch(e){}routeMapInstance=null}
@@ -298,8 +321,11 @@ function initializeRouteMap(){
  const bbox=[Math.min(...coords.map(p=>p[0])),Math.min(...coords.map(p=>p[1])),Math.max(...coords.map(p=>p[0])),Math.max(...coords.map(p=>p[1]))];
  // Avoid a large full-world rectangle when the GPS contains a few stray points.
  const lineData={type:'Feature',properties:{},geometry:{type:'LineString',coordinates:coords}};
- function leafletFallback(){
-   if(!window.L){showFallback();return}
+ async function leafletFallback(){
+   showFallback();
+   const ready=await loadRouteMapLibrary("leaflet");
+   if(!el.isConnected)return;
+   if(!ready){showFallback();return}
    try{
     showCanvas();
     const m=L.map(el,{zoomControl:false,attributionControl:true,scrollWheelZoom:false,preferCanvas:true});
@@ -314,7 +340,9 @@ function initializeRouteMap(){
     requestAnimationFrame(()=>requestAnimationFrame(fit));setTimeout(fit,300);
    }catch(e){console.warn('Map fallback unavailable',e);showFallback()}
  }
- if(!window.maplibregl){leafletFallback();return}
+ const vectorReady=await loadRouteMapLibrary("vector");
+ if(!el.isConnected)return;
+ if(!vectorReady){void leafletFallback();return}
  let m=null,loaded=false;
  try{
   showCanvas();
@@ -356,7 +384,7 @@ function initializeRouteMap(){
   });
   m.on('webglcontextlost',()=>{console.warn('Map WebGL context lost');showFallback()});
   m.on('error',e=>{if(!loaded)console.warn('Vector map loading issue:',e?.error||e)});
-  setTimeout(()=>{if(!loaded&&el.isConnected){try{m.remove()}catch(e){}routeMapInstance=null;showFallback();leafletFallback()}},12500);
+  setTimeout(()=>{if(!loaded&&el.isConnected&&routeMapInstance===m){try{m.remove()}catch(e){}routeMapInstance=null;showFallback();leafletFallback()}},12500);
  }catch(e){console.warn('Vector map unavailable; using fallback',e);if(m)try{m.remove()}catch(_){}routeMapInstance=null;leafletFallback()}
 }
 

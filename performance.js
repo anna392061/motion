@@ -269,7 +269,7 @@ function install(){
  };
  const oldHydrate=hydrate;
  hydrate=async function(){
-  await oldHydrate();const alerts=makeAlerts();if(alerts.length){render();toast("发现 "+alerts.length+" 项跑步表现变化");}
+  await oldHydrate();const diag=window.MOTIONDiagnostics,mark=diag?.begin("startup-insights");try{const alerts=makeAlerts();if(alerts.length){render();toast("发现 "+alerts.length+" 项跑步表现变化");}}finally{diag?.end(mark)}
  };
  if(typeof importSelectedActivities==="function"){
   const originalImport=importSelectedActivities;

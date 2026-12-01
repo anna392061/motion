@@ -54,5 +54,150 @@ const count=(function runTests(api){
  // 28,000 is an exact multiple of 7; stop occurs once.
  const screen={samples:ride.filter(r=>!(r[1]>12000&&r[1]<12080)&&!(r[1]>22000&&r[1]<22085)),timer:timestamp-967,elapsed:timestamp,events,distance:31960};
  const screen5=api.analyze(screen,5),screen20=api.analyze(screen,20);test(screen5.rows.length===7&&screen20.rows.length===2,"31.96 km split shape");test(screen5.rows.every(r=>near(r.speed,25.2))&&screen20.rows.every(r=>near(r.speed,25.2)),"screenshot-shaped gaps no blank averages");test(near(screen5.overall.stopped,967)&&near(screen5.overall.seconds,timestamp-967),"16:07 only in overview");
+
+ // Stage 02-A: distinguish missing timer metadata from contradictory timer metadata.
+ const fallbackRaw={...stop,timer:null,events:[]};
+ const fallback=api.analyze(fallbackRaw,5);
+ test(fallback.movingBasis==="sample-estimate"&&!fallback.reliableTimer,"fallback provenance");
+ test(near(fallback.overall.seconds,1200)&&near(fallback.overall.speed,36),"fallback excludes observed stop");
+ test(fallback.overall.estimated&&fallback.rows.every(r=>r.estimated),"all fallback moving estimates labelled");
+ test(fallback.overall.timer===null&&fallback.overall.stopped===null&&fallback.overall.np===null,"no invented timer, stop total or NP");
+ test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("≈"),"fallback estimate shown in UI");
+ test(api.analyze({...fallbackRaw,timer:1100},5).overall.seconds===null,"contradictory timer still rejected");
+ test(api.analyze({...fallbackRaw,elapsed:1400},5).overall.seconds===null,"unobserved activity edges rejected");
+ test(api.analyze({...fallbackRaw,distance:11000},5).overall.seconds===null,"fallback still rejects session distance mismatch");
+ const absentSpeed={...raw,timer:null,events:[],samples:raw.samples.map(x=>[x[0],x[1],null,...x.slice(3)])};
+ test(near(api.analyze(absentSpeed,5).overall.seconds,3600),"dense distance-only fallback");
+ const sparseFallback={...absentSpeed,samples:absentSpeed.samples.filter(r=>r[0]<300||r[0]>700)};
+ test(api.analyze(sparseFallback,5).rows[0].seconds===null,"fallback does not hide major ambiguous gap");
+ const low={samples:Array.from({length:1201},(_,t)=>[t,t*.15,.15,100,60,110,20]),timer:1200,elapsed:1200,events:[{t:0,action:"start"},{t:1200,action:"stop"}],distance:180};
+ const slow=api.analyze(low,5);
+ test(near(slow.overall.seconds,1200)&&near(slow.overall.end,.18)&&slow.overall.estimated,"corroborated very slow pedalling retained");
+ const driftOnly={...low,samples:low.samples.map(x=>[...x.slice(0,4),0,...x.slice(5)])};
+ test(api.analyze(driftOnly,5)===null,"slow drift without pedalling not promoted");
+ const contradictorySlow={...low,samples:low.samples.map(x=>[x[0],x[1],.49,...x.slice(3)])};
+ test(api.analyze(contradictorySlow,5)===null,"slow sensor/distance disagreement not promoted");
+ for(const k of [5,10,20,30]){
+  const result=api.analyze(fallbackRaw,k);
+  test(near(result.rows.reduce((sum,r)=>sum+r.seconds,0),1200)&&result.checks.time&&result.checks.distance,"fallback conservation "+k);
+ }
+
+ // Stage 02-B: reusable in-memory timeline without changing time or distance semantics.
+ const stream=api.buildActivityStream(pause), frozenRaw=JSON.stringify(pause);
+ test(stream.schemaVersion===1&&stream.intervals.length===1300,"stream includes all recorded intervals");
+ test(near(stream.intervals.reduce((s,q)=>s+q.paused,0),100),"stream retains pause duration");
+ test(near(stream.intervals.reduce((s,q)=>s+q.moving,0),1200),"stream retains moving duration");
+ test(stream.intervals.some(q=>q.state==="paused"&&q.start===q.end),"paused interval state and distance");
+ const stopStream=api.buildActivityStream(stop);
+ test(near(stopStream.intervals.reduce((s,q)=>s+q.stationary,0),100),"stream retains stationary duration");
+ test(stopStream.intervals.every(q=>near(q.t1-q.t0,q.live+q.paused)),"recorded interval time conserved");
+ for(const k of [5,10,20,30]){
+  test(JSON.stringify(api.analyzeStream(stream,k))===JSON.stringify(api.analyze(pause,k)),"same prepared and standalone analysis "+k);
+  test(JSON.stringify(api.results({cyclingRaw:pause},k))===JSON.stringify(api.analyze(pause,k)),"same cached and standalone analysis "+k);
+ }
+ test(JSON.stringify(pause)===frozenRaw,"analysis does not mutate raw data");
+ const chart=api.speedChartSeries({cyclingRaw:stop});
+ test(chart.length<=381&&chart.some(p=>p[1]===0)&&chart[0][0]===0&&chart.at(-1)[0]===1300,"raw speed chart retains stopped samples and elapsed axis");
+ chart[0][1]=999;test(api.speedChartSeries({cyclingRaw:stop})[0][1]!==999,"chart cannot mutate cache");
+ test(api.speedChartSeries({speedSeries:[[0,1],[1,2]]}).length===2,"historical chart fallback");
+ const activity={cyclingRaw:pause};api.results(activity,5);activity.cyclingRaw=raw;
+ test(near(api.results(activity,5).overall.seconds,3600),"raw replacement invalidates cache");
+ const changed={...raw};api.results({cyclingRaw:changed},5);changed.timer=3000;
+ test(api.results({cyclingRaw:changed},5).overall.seconds===null,"timer change invalidates cache");
+ api.clearActivityStream();test(near(api.results({cyclingRaw:pause},5).overall.seconds,1200),"explicit cache reset");
+ test(api.analyzeStream(null,5)===null&&api.analyzeStream(stream,7)===null,"invalid stream or split rejected");
+
+ // Stage 02-C: elapsed, timer and moving time are independent.
+ const manual=api.analyze(pause,5),auto=api.analyze(stop,5);
+ const times=(r)=>[r.elapsed,r.timer,r.moving];
+ test(JSON.stringify(times(manual.rows[1]))===JSON.stringify([600,500,500]),"manual pause only increases elapsed");
+ test(JSON.stringify(times(auto.rows[1]))===JSON.stringify([600,600,500]),"stationary timer increases elapsed and timer");
+ test(manual.rows[1].paused===100&&manual.rows[1].stationary===0,"manual pause recorded in split");
+ test(auto.rows[1].paused===0&&auto.rows[1].stationary===100,"stationary recorded in split");
+ test(JSON.stringify(times(manual.overall))===JSON.stringify([1300,1200,1200]),"manual activity time bases");
+ test(JSON.stringify(times(auto.overall))===JSON.stringify([1300,1300,1200]),"stationary activity time bases");
+ for(const k of [5,10,20,30]){
+  for(const fixture of [pause,stop,absent]){
+   const result=api.analyze(fixture,k);
+   const total=key=>result.rows.reduce((sum,r)=>sum+r[key],0);
+   test(near(total("elapsed"),1300)&&near(total("timer"),result.overall.timer)&&near(total("moving"),1200),"all time bases conserved "+k);
+   test(result.checks.elapsedConserved&&result.checks.timerConserved&&result.checks.partitionConserved,"partition checks "+k);
+  }
+ }
+ const noTimer=api.analyze(fallbackRaw,5);
+ test(noTimer.rows.every(r=>r.timer===null&&r.paused===null)&&noTimer.overall.timer===null,"fallback does not claim known timer or pause");
+ test(near(noTimer.rows.reduce((sum,r)=>sum+r.elapsed,0),1300)&&near(noTimer.overall.moving,1200),"fallback preserves observed elapsed");
+ const edge=api.analyze({...pause,elapsed:1400},5);
+ test(edge.overall.elapsed===1400&&edge.overall.unallocatedElapsed===100&&near(edge.rows.reduce((sum,r)=>sum+r.elapsed,0),1300),"unsampled activity edges not fabricated");
+ const boundary={samples:Array.from({length:1301},(_,i)=>[i,(i<=500?i:i<600?500:i-100)*10,i>=500&&i<600?0:10,100,80,120,20]),timer:1200,elapsed:1300,events:[{t:0,action:"start"},{t:500,action:"stop"},{t:600,action:"start"},{t:1300,action:"stop"}]};
+ const exact=api.analyze(boundary,5);
+ test(exact.rows[0].paused===0&&exact.rows[1].paused===100,"boundary stop assigned to next split");
+ const tail={samples:Array.from({length:1101},(_,i)=>[i,Math.min(i,1000)*10,i>=1000?0:10,100,80,120,20]),timer:1100,elapsed:1100,events:[{t:0,action:"start"},{t:1100,action:"stop"}]};
+ const tailResult=api.analyze(tail,5);
+ test(tailResult.rows.length===2&&tailResult.rows[1].stationary===100&&near(tailResult.rows[1].elapsed,600),"final stop assigned to last split");
+ const crossing={samples:[[0,0,10,100,80,120,20],[499,4990,10,100,80,120,20],[511,5010,10,100,80,120,20],[1010,10000,10,100,80,120,20]],timer:1000,elapsed:1010,events:[{t:0,action:"start"},{t:500,action:"stop"},{t:510,action:"start"},{t:1010,action:"stop"}]};
+ const cross=api.analyze(crossing,5);
+ test(cross.rows.every(r=>r.timeAllocationEstimated)&&near(cross.rows.reduce((sum,r)=>sum+r.elapsed,0),1010),"interpolated boundary allocation marked");
+ test(cross.checks.elapsedConserved&&cross.checks.timerConserved,"mixed boundary conserved");
+ const historical=api.legacy({distance:1,splits:[{km:1,distanceKm:1,seconds:120}]},5);
+ test(historical.rows[0].timer===undefined&&historical.rows[0].moving===undefined,"legacy time not relabelled");
+ test(!api.renderSplits({type:"cycle",cyclingRaw:pause}).includes(">总耗时</th>"),"default table stays minimal");
+
+ // Stage 02-D: provenance and quality classification, without probability scores.
+ const verified=api.analyze(raw,5);
+ test(verified.quality.status==="verified"&&verified.overall.quality.movingTime.status==="verified","clean movement verified");
+ test(verified.overall.coverage.power===1&&verified.overall.quality.power.status==="verified","complete power coverage");
+ test(verified.rows[0].quality.np.status==="unavailable"&&verified.rows[0].quality.np.reasons.includes("np_duration_under_600s"),"short NP explained");
+ const estimated=api.analyze(fallbackRaw,5);
+ test(estimated.quality.status==="estimated"&&estimated.overall.quality.movingTime.reasons.includes("timer_metadata_missing"),"missing timer estimates labelled");
+ test(estimated.overall.quality.timerTime.status==="unavailable"&&estimated.overall.quality.np.status==="unavailable","no fabricated timer or NP quality");
+ const conflict=api.analyze({...raw,distance:35000},5);
+ test(conflict.quality.status==="conflicting"&&conflict.rows.every(r=>r.quality.movingSpeed.status==="conflicting"&&r.speed===null),"distance conflict classified");
+ const timerConflict=api.analyze({...raw,timer:3400},5);
+ test(timerConflict.quality.status==="conflicting"&&timerConflict.overall.quality.timerTime.status==="conflicting","timer contradiction classified");
+ const missingEvents=api.analyze({...raw,timer:3400,events:[]},5);
+ test(missingEvents.overall.quality.timerTime.status==="partial"&&missingEvents.overall.quality.movingTime.status==="unavailable","summary without events is not automatically contradictory");
+ const partialGap=api.analyze({...raw,samples:raw.samples.filter(r=>r[0]<300||r[0]>700).map(r=>[r[0],r[1],null,...r.slice(3)])},5);
+ test(partialGap.quality.status==="partial"&&partialGap.rows[0].quality.movingTime.status==="partial"&&partialGap.rows[2].quality.movingTime.status==="verified","major gaps localised");
+ const noPower=api.analyze({...raw,samples:raw.samples.map(x=>[...x.slice(0,3),null,...x.slice(4)])},5);
+ test(noPower.overall.power===null&&noPower.overall.coverage.power===0&&noPower.overall.quality.power.status==="unavailable","missing power distinct from zero");
+ test(zero.overall.quality.power.status==="verified"&&zero.overall.power===0,"actual zero power valid");
+ const partialPower=api.analyze({...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])},5);
+ test(near(partialPower.overall.coverage.power,.99)&&partialPower.overall.power===100&&partialPower.overall.quality.power.status==="partial","available but partially covered power");
+ const insufficientPower=api.analyze({...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<360?null:x[3],...x.slice(4)])},5);
+ test(insufficientPower.overall.power===null&&insufficientPower.overall.quality.power.status==="partial","insufficient coverage suppresses metric");
+ test(api.analyze({...pause,elapsed:1400},5).overall.quality.elapsedTime.status==="partial","unsampled edges indicated");
+ test(api.analyze({...pause,elapsed:1000},5).overall.quality.elapsedTime.status==="conflicting","shorter device elapsed contradiction");
+ test(cross.rows.every(r=>r.quality.elapsedTime.status==="estimated"),"boundary allocation quality");
+ test(historical.quality.status==="unavailable"&&historical.rows[0].quality.movingTime.status==="unavailable","legacy moving time not claimed");
+ test(api.renderSplits({type:"cycle",cyclingRaw:{...raw,distance:35000}}).includes("数据冲突"),"conflict visible in existing helper");
+ test(api.renderSplits({type:"cycle",cyclingRaw:fallbackRaw}).includes("含估算值"),"estimate visible in existing helper");
+ test(!api.renderSplits({type:"cycle",cyclingRaw:raw}).includes("数据质量："),"clean results no extra status");
+ test(api.summaryFields({type:"cycle",cyclingRaw:fallbackRaw,minutes:20}).some(x=>x[0]==="历史记录时长"),"unknown timer not mislabeled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:estimated?fallbackRaw:raw}).find(x=>x[0]==="移动时间")[1].startsWith("≈"),"summary estimated movement labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i<36?null:x[3],...x.slice(4)])}}).find(x=>x[0]==="平均功率")[1]==="≈100 W","summary partial sensor coverage labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...pause,elapsed:1000}}).some(x=>x[0]==="记录跨度（设备总耗时冲突）"),"elapsed conflict summary labelled");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,timer:3400}}).some(x=>x[0]==="设备计时（冲突）"),"timer conflict summary labelled");
+
+ // Stage 02-E: long rides, immutable backups and repeated display paths.
+ for(const n of [7200,28800,43200]){
+  const large={samples:Array.from({length:n+1},(_,i)=>[i,i*7,7,120,85,130,20]),timer:n,elapsed:n,distance:n*7,events:[{t:0,action:"start"},{t:n,action:"stop"}]};
+  const stream=api.buildActivityStream(large);
+  test(stream.intervals.length===n&&stream.rawSpeed.length<=381,"bounded chart and long ride "+n);
+  for(const k of [5,10,20,30]){
+   const r=api.analyzeStream(stream,k);
+   test(near(r.overall.seconds,n)&&near(r.overall.speed,25.2)&&r.checks.elapsedConserved&&r.checks.timerConserved,"long ride conservation "+n+"/"+k);
+  }
+ }
+ const backupRecord={id:"synthetic",type:"cycle",date:"2026-01-01",minutes:20,title:"Original",notes:"Keep",cyclingRaw:{...pause,version:2,fitBase64:"AQID"},shoeId:"keep"};
+ const encoded=JSON.stringify({format:"motion-backup-v1",activities:[backupRecord]});
+ const restored=JSON.parse(encoded).activities[0];
+ test(JSON.stringify(api.results(restored,5))===JSON.stringify(api.results(backupRecord,5)),"JSON roundtrip preserves analysis");
+ api.renderSplits(restored);api.summaryFields(restored);api.renderSplits(restored);
+ test(JSON.stringify(restored)===JSON.stringify(backupRecord),"display does not modify source or archive");
+ const exposed=api.results(restored,5);exposed.rows[0].speed=999;
+ test(!api.renderSplits(restored).includes(">999.0<"),"public analysis cannot poison display cache");
+ api.clearActivityStream();test(api.summaryFields(restored).find(x=>x[0]==="移动时间")[1]==="20:00","reopen after cache release");
+ test(api.needsRefresh({type:"run",sourceKey:"garmin:12"})===false,"running untouched by cycling migration");
  return count;
 })(api);console.log(count+' cycling assertions passed');

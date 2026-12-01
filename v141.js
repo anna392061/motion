@@ -67,23 +67,7 @@ function sameDateWatchCandidates(manual){
 // One IndexedDB readwrite transaction ensures the two pointers are committed
 // together. In-memory state changes only after the write has completed.
 async function persistActivityPair(first,second){
-  try{
-    const db=await openDB();
-    await new Promise((resolve,reject)=>{
-      const tx=db.transaction('activities','readwrite');
-      const store=tx.objectStore('activities');
-      store.put(first);store.put(second);
-      tx.oncomplete=resolve;
-      tx.onerror=()=>reject(tx.error||Error('关联保存失败'));
-      tx.onabort=()=>reject(tx.error||Error('关联保存已取消'));
-    });
-  }catch(err){
-    // Only use fallback for IndexedDB availability failures, not transaction errors.
-    if(err?.name!=='SecurityError' && err?.name!=='NotSupportedError' &&
-       !String(err?.message||'').includes('IndexedDB'))throw err;
-    localStorage.setItem('motion_fallback_activities',JSON.stringify(
-      state.manual.map(a=>a.id===first.id?first:a.id===second.id?second:a)));
-  }
+  await writeActivityBatch({put:[first,second]});
   for(const updated of [first,second]){
     const old=rawById(updated.id);
     if(!old)continue;
@@ -110,8 +94,7 @@ async function unlinkStrengthRecords(manualId){
     delete newManual.linkedWatchId;delete newWatch.linkedManualId;
     await persistActivityPair(newManual,newWatch);
   }else{
-    delete manual.linkedWatchId;
-    await storeActivity(manual);
+    const patch={...manual};delete patch.linkedWatchId;await storeActivity(patch);delete manual.linkedWatchId;
   }
   return true;
 }
@@ -185,9 +168,12 @@ deleteSelectedActivity=async function(){
   const raw=rawById(state.activityID);if(!raw)return;
   if(!confirm('删除「'+raw.title+'」这条原始运动？'+((raw.linkedWatchId||raw.linkedManualId)?'关联将自动解除，另一条原始记录仍保留。':'')))return;
   const manual=isStrengthLog(raw)?raw:rawById(raw.linkedManualId);
-  if(manual?.linkedWatchId)await unlinkStrengthRecords(manual.id);
-  state.manual=state.manual.filter(a=>a.id!==raw.id);
-  await removeSavedActivity(raw.id);closeOverlay();toast('已删除记录，另一条记录未受影响');
+  const updates=[];
+  const partner=rawById(raw.linkedWatchId||raw.linkedManualId);
+  if(partner){const patch={...partner};if(patch.linkedWatchId===raw.id)delete patch.linkedWatchId;if(patch.linkedManualId===raw.id)delete patch.linkedManualId;updates.push(patch)}
+  await writeActivityBatch({put:updates,remove:[raw.id]});
+  for(const patch of updates){const old=rawById(patch.id);if(old){for(const key of ['linkedWatchId','linkedManualId'])if(!(key in patch))delete old[key];Object.assign(old,patch)}}
+  state.manual=state.manual.filter(a=>a.id!==raw.id);closeOverlay();toast('已删除记录，另一条记录未受影响');
 };
 
 // At import selection, matching manual workouts are *suggestions only*.
@@ -272,7 +258,8 @@ importSelectedActivities=async function(){
 // Restore reconciles link metadata on equal IDs rather than silently dropping
 // the relationships when restoring into an already populated installation.
 exportData=function(){
-  downloadJSON({format:'motion-backup-v1',appVersion:'1.4.1',exportedAt:new Date().toISOString(),activities:state.manual,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
+  if(activityStorageStatus!=='ready'&&!confirm('存储异常：当前页面可能不完整或包含未保存的修改。是否导出仅供恢复的副本？'))return;
+  downloadJSON({format:'motion-backup-v1',recoveryOnly:activityStorageStatus!=='ready',appVersion:'1.4.12-rc.1',exportedAt:new Date().toISOString(),activities:state.manual,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
     'MOTION-backup-'+dateKey(new Date())+'.json');
   toast('完整备份已下载（包含力量训练关联）');
 };
@@ -283,7 +270,9 @@ importBackup=async function(){
     try{
       const data=JSON.parse(await file.text());
       if(data.format!=='motion-backup-v1'||!Array.isArray(data.activities))throw Error('不是兼容的 MOTION 备份');
+      if(activityStorageStatus!=='ready')throw Error('主存储不可写，请先恢复存储访问');
       const activityMap=new Map(state.manual.map(a=>[a.id,a]));
+      const changed=new Map();
       let added=0,updated=0;
       for(const incoming of data.activities){
         if(!incoming||!incoming.id||!incoming.date||!incoming.type)continue;
@@ -295,14 +284,15 @@ importBackup=async function(){
               if(!patch[field]&&value)patch[field]=value;
             }else if(patch[field]===undefined||patch[field]===null||Array.isArray(patch[field])&&!patch[field].length){patch[field]=value}
           }
-          Object.assign(existing,patch);await storeActivity(existing);updated++;
+          changed.set(patch.id,patch);activityMap.set(patch.id,patch);updated++;
         }else{
           // Restore the exact original IDs rather than using date-based fuzzy
           // deduplication, which could merge two distinct sessions.
-          state.manual.push(incoming);activityMap.set(incoming.id,incoming);
-          await storeActivity(incoming);added++;
+          changed.set(incoming.id,incoming);activityMap.set(incoming.id,incoming);added++;
         }
       }
+      await writeActivityBatch({put:[...changed.values()]});
+      state.manual=[...activityMap.values()];window.MOTIONCycling?.clearActivityStream();
       if(Array.isArray(data.gear)){
         for(const g of data.gear)if(g?.id&&!gearList.some(x=>x.id===g.id))gearList.push(g);
         gearSave();
@@ -325,5 +315,5 @@ importBackup=async function(){
 
 const settingsOverlayBefore141=settingsOverlay;
 settingsOverlay=function(){
-  return settingsOverlayBefore141().replace('V1.4','V1.4.1')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`;
+  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC1')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`;
 };

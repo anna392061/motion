@@ -32,11 +32,60 @@ function openDB(){if(!('indexedDB' in window))return Promise.reject(Error('当�
  if(databasePromise)return databasePromise;
  databasePromise=new Promise((resolve,reject)=>{const req=indexedDB.open('motion-personal-v1',1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('activities'))req.result.createObjectStore('activities',{keyPath:'id'});};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)}).catch(e=>{databasePromise=null;throw e});return databasePromise;
 }
-async function listSavedActivities(){try{const db=await openDB();return await new Promise((resolve,reject)=>{const t=db.transaction('activities','readonly'),r=t.objectStore('activities').getAll();r.onsuccess=()=>resolve(r.result||[]);r.onerror=()=>reject(r.error)})}catch(e){console.warn('IndexedDB unavailable, using localStorage fallback',e);try{return JSON.parse(localStorage.getItem('motion_fallback_activities')||'[]')}catch{return []}}}
-async function storeActivity(item){try{const db=await openDB();return await new Promise((resolve,reject)=>{const t=db.transaction('activities','readwrite');t.objectStore('activities').put(item);t.oncomplete=resolve;t.onerror=()=>reject(t.error)})}catch(e){localStorage.setItem('motion_fallback_activities',JSON.stringify(state.manual))}}
-async function removeSavedActivity(id){try{const db=await openDB();await new Promise((resolve,reject)=>{const tx=db.transaction('activities','readwrite');tx.objectStore('activities').delete(id);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)})}catch(e){console.warn(e);localStorage.setItem('motion_fallback_activities',JSON.stringify(state.manual.filter(a=>a.id!==id)))}}
-async function clearActivities(){try{const db=await openDB();await new Promise((resolve,reject)=>{const tx=db.transaction('activities','readwrite');tx.objectStore('activities').clear();tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)})}catch(e){console.warn(e)}localStorage.removeItem('motion_fallback_activities')}
-async function hydrate(){state.manual=await listSavedActivities();render();if('serviceWorker' in navigator && window.location.protocol==='https:'){try{await navigator.serviceWorker.register('./sw.js',{scope:'./'})}catch(e){console.warn('Service worker:',e)}}}
+// Stage 02-F: IndexedDB is authoritative. Never silently switch writable
+// databases; old localStorage activity snapshots remain recovery evidence.
+const LEGACY_ACTIVITY_KEY='motion_fallback_activities';
+let activityStorageStatus='loading', legacyActivitySnapshot=null;
+function loadLegacyActivitySnapshot(){
+ try{legacyActivitySnapshot=localStorage.getItem(LEGACY_ACTIVITY_KEY)}catch{legacyActivitySnapshot=null}
+}
+function activityStorageLabel(){
+ return activityStorageStatus==='ready'?'IndexedDB':activityStorageStatus==='loading'?'正在读取':'只读 · 存储异常';
+}
+function legacyRecoveryNotice(){
+ return legacyActivitySnapshot===null?'':`<div class="settings-row"><div><b>旧备用运动数据</b><small>保留原样，未自动合并；可能包含旧记录或未同步修改。</small></div><button class="soft-btn" onclick="exportLegacyActivityRecovery()">导出恢复副本</button></div>`;
+}
+function exportLegacyActivityRecovery(){
+ if(legacyActivitySnapshot===null)return;
+ let activities;try{activities=JSON.parse(legacyActivitySnapshot)}catch{}
+ if(Array.isArray(activities))downloadJSON({format:'motion-backup-v1',recoveryOnly:true,activities},'MOTION-legacy-recovery.json');
+ else downloadJSON({format:'motion-legacy-recovery-raw',raw:legacyActivitySnapshot},'MOTION-legacy-recovery-raw.json');
+}
+function failActivityStorage(e){
+ const first=activityStorageStatus!=='blocked';activityStorageStatus='blocked';
+ console.error('Activity storage blocked',e);
+ if(first)alert('运动存储读写异常，已停止写入。页面可能包含未保存的修改，请先保留页面与原始文件，必要时导出恢复副本，再重新打开检查。');
+}
+async function activityTransaction(mode,work){
+ const db=await openDB();
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction('activities',mode);let result;
+  tx.oncomplete=()=>resolve(result?.result);
+  tx.onerror=()=>reject(tx.error||Error('运动数据事务失败'));
+  tx.onabort=()=>reject(tx.error||Error('运动数据事务已取消'));
+  try{result=work(tx.objectStore('activities'))}catch(e){try{tx.abort()}catch{}reject(e)}
+ });
+}
+async function listSavedActivities(){
+ loadLegacyActivitySnapshot();
+ try{const rows=await activityTransaction('readonly',store=>store.getAll());activityStorageStatus='ready';return rows||[]}
+ catch(e){failActivityStorage(e);return []}
+}
+async function writeActivityBatch({put=[],remove=[],clear=false}={}){
+ if(activityStorageStatus!=='ready')throw Error('运动存储尚未就绪或处于只读保护，请重新打开应用检查');
+ try{
+  await activityTransaction('readwrite',store=>{
+   if(clear)store.clear();for(const id of remove)store.delete(id);for(const item of put)store.put(item);
+  });
+ }catch(e){failActivityStorage(e);throw e}
+}
+async function storeActivity(item){await writeActivityBatch({put:[item]})}
+async function removeSavedActivity(id){await writeActivityBatch({remove:[id]})}
+async function clearActivities(){await writeActivityBatch({clear:true})}
+async function hydrate(){
+ state.manual=await listSavedActivities();render();
+ if('serviceWorker' in navigator && window.location.protocol==='https:'){try{await navigator.serviceWorker.register('./sw.js',{scope:'./'})}catch(e){console.warn('Service worker:',e)}}
+}
 function getStart(a){return new Date(a.start || a.date+'T12:00:00').getTime()}
 function hasDuplicate(candidate){const exact=state.manual.find(a=>a.sourceKey&&candidate.sourceKey&&a.sourceKey===candidate.sourceKey);if(exact)return exact;
  return state.manual.find(a=>!(a.type==='strength'&&candidate.type==='strength'&&(!!a.log!==!!candidate.log))&&a.type===candidate.type&&a.date===candidate.date&&
@@ -45,13 +94,13 @@ function hasDuplicate(candidate){const exact=state.manual.find(a=>a.sourceKey&&c
   (a.distance==null||candidate.distance==null||Math.abs(a.distance-candidate.distance)<=Math.max(0.4,candidate.distance*0.06)))
 }
 async function addActivity(item){if(!item||!item.type||!item.date||!Number.isFinite(item.minutes))return 'skipped';
- const old=hasDuplicate(item);if(old){let changed=false;for(const f of ['routePoints','hrSeries','altitudeSeries','paceSeries','splits','gain','cal','distance','hr']){
-  const val=item[f];if((old[f]===undefined||old[f]===null||(Array.isArray(old[f])&&!old[f].length))&&val!==undefined&&val!==null){old[f]=val;changed=true}
- }if(item.routePoints?.length&&!old.route){old.route=true;changed=true}if(changed)await storeActivity(old);return 'duplicate'}
- state.manual.push(item);await storeActivity(item);return 'added';
+ const old=hasDuplicate(item);if(old){const patch={...old};let changed=false;for(const f of ['routePoints','hrSeries','altitudeSeries','paceSeries','splits','gain','cal','distance','hr']){
+  const val=item[f];if((old[f]===undefined||old[f]===null||(Array.isArray(old[f])&&!old[f].length))&&val!==undefined&&val!==null){patch[f]=val;changed=true}
+ }if(item.routePoints?.length&&!old.route){patch.route=true;changed=true}if(changed){await storeActivity(patch);Object.assign(old,patch)}return 'duplicate'}
+ await storeActivity(item);state.manual.push(item);return 'added';
 }
-async function updateActivitySport(){const a=state.manual.find(a=>a.id===state.activityID),field=document.getElementById('activity-type');if(!a||!field)return;a.type=field.value;if(a.distance){const m=a.minutes/a.distance;a.pace=Math.floor(m)+':'+String(Math.round((m%1)*60)).padStart(2,'0');a.speed=Number((a.distance/(a.minutes/60)).toFixed(1))}await storeActivity(a);showOverlay();toast('已修改运动类型')}
-async function deleteSelectedActivity(){const a=state.manual.find(a=>a.id===state.activityID);if(!a||!confirm('删除「'+a.title+'」这条运动记录？'))return;state.manual=state.manual.filter(x=>x.id!==a.id);await removeSavedActivity(a.id);closeOverlay();toast('记录已删除')}
+async function updateActivitySport(){const a=state.manual.find(a=>a.id===state.activityID),field=document.getElementById('activity-type');if(!a||!field)return;const patch={...a,type:field.value};if(a.distance){const m=a.minutes/a.distance;patch.pace=Math.floor(m)+':'+String(Math.round((m%1)*60)).padStart(2,'0');patch.speed=Number((a.distance/(a.minutes/60)).toFixed(1))}await storeActivity(patch);Object.assign(a,patch);showOverlay();toast('已修改运动类型')}
+async function deleteSelectedActivity(){const a=state.manual.find(a=>a.id===state.activityID);if(!a||!confirm('删除「'+a.title+'」这条运动记录？'))return;await removeSavedActivity(a.id);state.manual=state.manual.filter(x=>x.id!==a.id);closeOverlay();toast('记录已删除')}
 function saveConfig(){
  const urlEl=document.querySelector('#worker-url'),tokEl=document.querySelector('#worker-token');
  if(urlEl)config.url=urlEl.value.trim().replace(/\/+$/,'');
@@ -334,6 +383,6 @@ async function importFile(file){const ext=file.name.split('.').at(-1)?.toLowerCa
 }
 async function handleFileInput(event){const files=[...event.target.files];if(!files.length)return;let n=0,skipped=0,errors=[];for(const f of files){try{let r=await importFile(f);if(r==='added')n++;else skipped++}catch(e){errors.push(f.name+': '+e.message)}}event.target.value='';render();toast(`导入 ${n} 条，跳过 ${skipped} 条${errors.length?'；失败 '+errors.length+' 条':''}`);if(errors.length)alert(errors.join('\n'))}
 async function importBackup(){const i=document.createElement('input');i.type='file';i.accept='.json,application/json';i.onchange=async()=>{const f=i.files[0];if(!f)return;try{const data=JSON.parse(await f.text());if(data.format!=='motion-backup-v1'||!Array.isArray(data.activities))throw Error('不是 MOTION. 备份文件');let n=0;for(const a of data.activities){if((await addActivity(a))==='added')n++}if(confirm('已导入 '+n+' 条运动。是否同时恢复计划、收藏及笔记？')){if(Array.isArray(data.plan))state.plan=data.plan;if(Array.isArray(data.favorites))state.favorites=data.favorites;if(Array.isArray(data.wishlist))state.wishlist=data.wishlist;if(data.notes)state.notes=data.notes;persist()}render();toast('备份已恢复')}catch(e){alert('备份文件不正确：'+e.message)}};i.click()}
-async function removeSamples(){const ids=state.manual.filter(a=>a.id?.startsWith('sample-')).map(a=>a.id);if(!ids.length){toast('没有演示数据');return}for(const id of ids){await removeSavedActivity(id)}state.manual=state.manual.filter(a=>!ids.includes(a.id));render();toast('已移除 '+ids.length+' 条演示样例')}
+async function removeSamples(){const ids=state.manual.filter(a=>a.id?.startsWith('sample-')).map(a=>a.id);if(!ids.length){toast('没有演示数据');return}await writeActivityBatch({remove:ids});state.manual=state.manual.filter(a=>!ids.includes(a.id));render();toast('已移除 '+ids.length+' 条演示样例')}
 async function loadSample(){const seed=sampleRecords.map(r=>({...r,id:'sample-'+r.id,source:'演示数据 · SAMPLE',sourceKey:'sample:'+r.id}));let n=0;for(const r of seed){if((await addActivity(r))==='added')n++}state.calendarMonth=new Date(2026,9,1,12);state.weekOverview=new Date(2026,9,29,12);state.selectedDate='2026-10-30';state.nav='overview';closeSync();render();toast('已加载 '+n+' 条演示记录（可从设置清除）')}
 window.addEventListener('DOMContentLoaded',()=>{document.querySelector('#import-file')?.addEventListener('change',handleFileInput);hydrate()});

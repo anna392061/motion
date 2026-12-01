@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.11; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.1; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
@@ -23,7 +23,7 @@ function fromDecoded(decoded){
  return {version:2,samples,route:route||[],events:events||[],timer:safe(session.totalTimerTime),elapsed:safe(session.totalElapsedTime),distance:safe(session.totalDistance),np:safe(session.normalizedPower,0,5000),cadence:safe(session.avgCadence,0,300),power:safe(session.avgPower,0,5000)};
 }
 function newBucket(start,end){
- return {start,end,seconds:0,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainCount:0,pieces:[],badPower:false};
+ return {start,end,seconds:0,recordedElapsed:0,recordedTimer:0,recordedPaused:0,recordedStationary:0,timeAllocationEstimated:false,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainCount:0,pieces:[],badPower:false};
 }
 function addPiece(b,dt,p,c,h,g,breakBefore,valid){
  if(dt<=0)return;
@@ -53,8 +53,10 @@ function finish(b,allowNP){
  const cadence=b.cadenceKnown/b.seconds>=MIN_COVERAGE&&b.cadenceTime>0?b.cadenceSum/b.cadenceTime:null;
  return {start:b.start,end:b.end,seconds:b.seconds,speed:b.seconds>0?(b.end-b.start)*3600/b.seconds:null,power:avg(b.powerSum,b.powerTime,b.seconds),np:allowNP?normalized(b):null,cadence,hr:avg(b.hrSum,b.hrTime,b.seconds),gain:b.gainCount?b.gain:null};
 }
-function analyze(raw,km){
- if(!raw||!DISTANCES.includes(km))return null;
+// Build a transient, device-independent analysis stream once per activity.
+// Distances are km; all time values are seconds; source samples are not modified.
+function buildActivityStream(raw){
+ if(!raw)return null;
  const rows=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[1])).sort((a,b)=>a[0]-b[0]);
  if(rows.length<2)return null;
  const first=rows[0],last=rows.at(-1),recordElapsed=last[0]-first[0],rawDistance=(last[1]-first[1])/1000;
@@ -76,16 +78,19 @@ function analyze(raw,km){
   }
   if(active)live+=b[0]-cursor;
   const paused=Math.max(0,dt-live);activeTime+=live;pausedTime+=paused;
-  if(live<=1e-8){excludedDistance+=meters;breakBefore=true;anchor=null;continue}
+  if(live<=1e-8){excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"paused",moving:0,live:0,paused,stationary:0,uncertainty:0});breakBefore=true;anchor=null;continue}
   const speeds=[a[2],b[2]].filter(v=>finite(v)&&v>=0&&v<=45);
   const bothMoving=speeds.length===2&&speeds.every(v=>v>.5);
   const stoppedEvidence=!bothMoving&&(!speeds.length||speeds.some(v=>v<=.5));
   // Distance is authoritative for stationary detection, except very short samples
   // with a moving speed sensor (distance may be quantized).
-  const stationary=meters<=.01&&!bothMoving||meters/live<=.2&&stoppedEvidence;
-  if(stationary){stationaryTime+=live;excludedDistance+=meters;breakBefore=true;anchor=null;continue}
+  // Very slow pedalling is not necessarily stationary. Require short, corroborated samples;
+  // never promote distance drift alone to movement.
+  const slowPedalling=paused<=1e-7&&dt<=MAX_GAP&&meters>.01&&speeds.length===2&&speeds.every(v=>v>.05&&v<=.5)&&[a[4],b[4]].every(c=>finite(c)&&c>0&&c<=300)&&meters/live>=Math.min(...speeds)*.5&&meters/live<=Math.max(...speeds)*2;
+  const stationary=meters<=.01&&!bothMoving||meters/live<=.2&&stoppedEvidence&&!slowPedalling;
+  if(stationary){stationaryTime+=live;excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"stationary",moving:0,live,paused,stationary:live,uncertainty:0});breakBefore=true;anchor=null;continue}
   const implied=meters/live;
-  let moving=live,estimated=false,unknown=false;
+  let moving=live,estimated=slowPedalling,unknown=false;
   if(meters<=.01){
    if(live<=2&&bothMoving){estimated=true}
    else{unknown=true;moving=0}
@@ -112,15 +117,83 @@ function analyze(raw,km){
   }
   if(!finite(anchor)||unknown||paused>1e-7||dt>MAX_GAP)anchor=alt[i];
   const start=moveDistance;moveDistance+=meters/1000;
-  intervals.push({start,end:moveDistance,moving,live,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse:unknown||paused>1e-7||dt>2,breakBefore:breakBefore||paused>1e-7||unknown});
+  intervals.push({t0:a[0],t1:b[0],start,end:moveDistance,rawMeters:meters,state:unknown?"uncertain":paused>1e-7||unresolved>0?"mixed":estimated?"estimated":"moving",moving,live,paused,stationary:0,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse:unknown||paused>1e-7||dt>2,breakBefore:breakBefore||paused>1e-7||unknown});
   breakBefore=unknown||paused>1e-7;
  }
  if(negativeDistance||moveDistance<=0)return null;
  const total=moveDistance;
+ const timerKnown=events.length>0||finite(raw.timer)&&Math.abs(raw.timer-recordElapsed)<=2;
+ const timerMismatch=finite(raw.timer)&&Math.abs(activeTime-raw.timer)>Math.max(3,raw.timer*.01);
+ const reliableTimer=timerKnown&&!timerMismatch;
+ const sessionDistance=finite(raw.distance)?raw.distance/1000:null;
+ const distanceMismatch=finite(sessionDistance)&&Math.abs(rawDistance-sessionDistance)>Math.max(.05,sessionDistance*.005);
+ const edgeElapsed=finite(raw.elapsed)&&raw.elapsed>=recordElapsed-2?Math.max(recordElapsed,raw.elapsed):recordElapsed;
+ const unobserved=Math.max(0,edgeElapsed-recordElapsed);
+ const elapsedConflict=finite(raw.elapsed)&&raw.elapsed<recordElapsed-2;
+ const timerConflict=timerMismatch&&(events.length>0||raw.timer>edgeElapsed+3);
+ // Missing timer metadata is not the same as contradictory metadata. Permit
+ // explicitly estimated movement from the recorded samples only, with the same
+ // distance and uncertainty checks. Do not invent device timer or pause totals.
+ const sampleFallback=!events.length&&!finite(raw.timer)&&unobserved<=3;
+ // Raw speed chart keeps its original elapsed-time axis and observed zero speeds.
+ // Bound the derived chart to the same sampling density as the existing UI.
+ const speedSamples=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[2])).map(r=>[r[0],r[2]]);
+ const stride=Math.max(1,Math.ceil(speedSamples.length/380));
+ const rawSpeed=speedSamples.filter((_,i)=>i%stride===0||i===speedSamples.length-1);
+ return {schemaVersion:1,intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer:finite(raw.timer)?raw.timer:null,timerConflict,elapsedConflict,deviceElapsed:finite(raw.elapsed)?raw.elapsed:null,rawSpeed};
+}
+// Only the activity currently being viewed is cached in memory. Raw objects are
+// replaced on import/refresh; openActivity also explicitly clears this cache.
+let streamCache=null;
+function clearActivityStream(){streamCache=null}
+function activityStream(raw){
+ if(!raw){clearActivityStream();return null}
+ const signature=[raw.samples,raw.samples?.length,raw.events,raw.events?.length,raw.timer,raw.elapsed,raw.distance];
+ if(streamCache?.raw===raw&&signature.every((v,i)=>Object.is(v,streamCache.signature[i])))return streamCache.stream;
+ const stream=buildActivityStream(raw);
+ streamCache={raw,signature,stream,analyses:new Map()};return stream;
+}
+// Keep at most four compact results for the current record; public analysis
+// stays fresh so callers cannot mutate the internal cached display data.
+function displayAnalysis(raw,km){
+ const stream=activityStream(raw);if(!stream||!DISTANCES.includes(km))return null;
+ if(!streamCache.analyses.has(km))streamCache.analyses.set(km,analyzeStream(stream,km));
+ return streamCache.analyses.get(km);
+}
+function speedChartSeries(a){
+ const points=activityStream(a?.cyclingRaw)?.rawSpeed;
+ return points?.length>1?points.map(p=>[p[0],p[1]]):a?.speedSeries||[];
+}
+function analyze(raw,km){return DISTANCES.includes(km)?analyzeStream(buildActivityStream(raw),km):null}
+// Quality is categorical evidence, not a statistical confidence score.
+const quality=(status,...reasons)=>({status,reasons});
+const isApproximate=q=>q?.status==="estimated"||q?.status==="partial";
+function metricQuality(value,coverage,computed,estimated,reason){
+ if(!computed)return quality("unavailable","moving_metrics_unavailable");
+ if(!finite(value))return quality(coverage>0&&coverage<1?"partial":"unavailable",reason);
+ if(coverage<1-1e-8)return quality("partial",reason);
+ return estimated?quality("estimated","estimated_moving_time"):quality("verified","recorded_samples");
+}
+function analyzeStream(stream,km){
+ if(!stream||!DISTANCES.includes(km))return null;
+ const {intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer,timerConflict,elapsedConflict,deviceElapsed}=stream;
  const buckets=Array.from({length:Math.ceil(total/km-1e-9)},(_,i)=>newBucket(i*km,Math.min(total,(i+1)*km)));
  const overall=newBucket(0,total);
  const at=d=>buckets[Math.max(0,Math.min(buckets.length-1,Math.floor((d+1e-9)/km)))];
+ // Half-open distance buckets [start,end); a stop exactly at a split
+ // boundary belongs to the next split, except at the final distance.
+ // Times before/after the sampled span remain unallocated, not invented.
+ function addTime(target,q,ratio,approximate){
+  target.recordedElapsed+=(q.t1-q.t0)*ratio;
+  target.recordedTimer+=q.live*ratio;
+  target.recordedPaused+=q.paused*ratio;
+  target.recordedStationary+=q.stationary*ratio;
+  target.timeAllocationEstimated=target.timeAllocationEstimated||approximate;
+ }
  for(const q of intervals){
+  if(q.state==="paused"||q.state==="stationary"){
+   addTime(at(q.start),q,1,false);addTime(overall,q,1,false);continue;
+  }
   const span=q.end-q.start,cuts=[q.start,q.end];
   if(span>0)for(let mark=(Math.floor((q.start+1e-9)/km)+1)*km;mark<q.end-1e-9;mark+=km)cuts.push(mark);
   cuts.sort((x,y)=>x-y);
@@ -128,6 +201,11 @@ function analyze(raw,km){
    const lo=cuts[j-1],hi=cuts[j],ratio=span>0?(hi-lo)/span:1;
    if(ratio<=0)continue;
    const bucket=at((lo+hi)/2);
+   // Without a sample at a distance boundary the elapsed/timer split is
+   // interpolated. A mixed moving/paused interval is particularly ambiguous.
+   const boundaryEstimate=cuts.length>2;
+   addTime(bucket,q,ratio,boundaryEstimate);
+   addTime(overall,q,ratio,false);
    for(const target of [bucket,overall]){
     target.active=(target.active||0)+q.live*ratio;
     target.uncertainty=(target.uncertainty||0)+q.uncertainty*ratio;
@@ -137,29 +215,55 @@ function analyze(raw,km){
    }
   }
  }
- const timerKnown=events.length>0||finite(raw.timer)&&Math.abs(raw.timer-recordElapsed)<=2;
- const timerMismatch=finite(raw.timer)&&Math.abs(activeTime-raw.timer)>Math.max(3,raw.timer*.01);
- const reliableTimer=timerKnown&&!timerMismatch;
- const sessionDistance=finite(raw.distance)?raw.distance/1000:null;
- const distanceMismatch=finite(sessionDistance)&&Math.abs(rawDistance-sessionDistance)>Math.max(.05,sessionDistance*.005);
- const edgeElapsed=finite(raw.elapsed)&&raw.elapsed>=recordElapsed-2?Math.max(recordElapsed,raw.elapsed):recordElapsed;
- const unobserved=Math.max(0,edgeElapsed-recordElapsed);
  function finishBucket(b){
   const uncertainty=b.uncertainty||0,activeSeconds=b.active||0;
   // Small unknown intervals may yield an explicitly approximate result.
   // Do not suppress an entire 20 km segment for a one-second ambiguity.
-  const ok=reliableTimer&&!distanceMismatch&&b.seconds>0&&uncertainty<=Math.max(10,activeSeconds*.05);
-  const r=finish(b,ok&&!b.npSparse);
-  return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,elapsed:activeSeconds};
+  const ok=(reliableTimer||sampleFallback)&&!distanceMismatch&&b.seconds>0&&uncertainty<=Math.max(10,activeSeconds*.05);
+  const r=finish(b,ok&&reliableTimer&&!b.npSparse);
+  return {...r,seconds:ok?b.seconds:null,speed:ok?r.speed:null,power:ok?r.power:null,np:ok?r.np:null,cadence:ok?r.cadence:null,hr:ok?r.hr:null,gain:ok?r.gain:null,estimated:ok&&(sampleFallback||!!b.estimated||uncertainty>0),unknown:uncertainty,complete:ok,active:activeSeconds,
+   moving:ok?b.seconds:null,elapsed:b.recordedElapsed,timer:reliableTimer?b.recordedTimer:null,
+   recordedElapsed:b.recordedElapsed,recordedTimer:reliableTimer?b.recordedTimer:null,
+   paused:reliableTimer?b.recordedPaused:null,stationary:b.recordedStationary,
+   timeAllocationEstimated:b.timeAllocationEstimated,timeScope:"recorded-span"};
  }
  const result=finishBucket(overall),out=buckets.map(finishBucket);
- result.elapsed=edgeElapsed;result.timer=finite(raw.timer)?raw.timer:reliableTimer?activeTime:null;
+ result.elapsed=edgeElapsed;result.timer=finite(deviceTimer)?deviceTimer:reliableTimer?activeTime:null;
+ result.deviceTimer=deviceTimer;result.unallocatedElapsed=unobserved;result.timeScope="activity";
+ result.timerBasis=finite(deviceTimer)?"device-summary":reliableTimer?"recorded-events":"unavailable";
  result.stopped=reliableTimer&&unobserved<=3?pausedTime+stationaryTime:null;
- result.paused=pausedTime;result.stationary=stationaryTime;
+ result.paused=reliableTimer?pausedTime:null;result.stationary=stationaryTime;
  const sum=key=>out.reduce((s,r)=>s+(r[key]||0),0);
- const checks={distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
- if(!checks.time||!checks.distance){for(const r of [...out,result]){r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
- return {rows:out,overall:result,basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
+ const elapsedConserved=Math.abs(sum("recordedElapsed")-recordElapsed)<.01;
+ const timerConserved=reliableTimer?Math.abs(sum("recordedTimer")-activeTime)<.01:null;
+ const partitionConserved=reliableTimer?out.every(r=>Math.abs(r.recordedElapsed-r.recordedTimer-r.paused)<.01):null;
+ const checks={elapsedConserved,timerConserved,partitionConserved,distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
+ if(!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false){for(const r of [...out,result]){r.moving=r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
+ // Attach per-metric evidence after conservation checks, without changing
+ // moving calculations or replacing sensor absence with numeric zero.
+ const invalidPartition=!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false;
+ function annotate(r,b,isOverall){
+  const reasons=[];
+  if(sampleFallback)reasons.push("timer_metadata_missing");
+  if(b.estimated)reasons.push("movement_inferred");
+  if(b.uncertainty>0)reasons.push("uncertain_intervals");
+  if(b.timeAllocationEstimated)reasons.push("distance_boundary_interpolated");
+  if(isOverall&&unobserved>0)reasons.push("unobserved_activity_edges");
+  const movingQuality=invalidPartition?quality("conflicting","partition_conservation_failed"):distanceMismatch?quality("conflicting","session_distance_mismatch"):timerConflict?quality("conflicting","timer_metadata_mismatch"):!finite(r.moving)?quality(b.uncertainty>0?"partial":"unavailable",b.uncertainty>0?"uncertain_intervals":unobserved>0?"unobserved_activity_edges":"timer_evidence_insufficient"):reasons.length?quality("estimated",...reasons):quality("verified","recorded_samples","timer_evidence");
+  const elapsedQuality=invalidPartition||elapsedConflict?quality("conflicting",invalidPartition?"partition_conservation_failed":"elapsed_metadata_mismatch"):isOverall&&unobserved>0?quality("partial","unobserved_activity_edges"):b.timeAllocationEstimated?quality("estimated","distance_boundary_interpolated"):isOverall&&!finite(deviceElapsed)?quality("estimated","recorded_span_only"):quality("verified","recorded_timestamps");
+  const timerQuality=invalidPartition||timerConflict?quality("conflicting",invalidPartition?"partition_conservation_failed":"timer_metadata_mismatch"):!finite(r.timer)?quality("unavailable","timer_evidence_insufficient"):!reliableTimer?quality("partial","timer_summary_without_event_reconciliation"):b.timeAllocationEstimated?quality("estimated","distance_boundary_interpolated"):isOverall&&unobserved>0?quality("partial","unobserved_activity_edges"):quality("verified","timer_evidence");
+  const cover=(seconds)=>b.seconds>0?Math.max(0,Math.min(1,(seconds||0)/b.seconds)):0;
+  const computed=finite(r.moving),estimated=isApproximate(movingQuality);
+  const coverage={power:cover(b.powerTime),cadence:cover(b.cadenceKnown),heartRate:cover(b.hrTime)};
+  const sensorQuality=(value,c,why)=>movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):metricQuality(value,c,computed,estimated,why);
+  const npQuality=movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):!computed?quality("unavailable","moving_metrics_unavailable"):finite(r.np)?(estimated?quality("estimated","estimated_moving_time"):quality("verified","recorded_power_samples")):!reliableTimer?quality("unavailable","timer_evidence_insufficient"):b.seconds<600?quality("unavailable","np_duration_under_600s"):b.npSparse||b.badPower||coverage.power<.99?quality(coverage.power>0?"partial":"unavailable","np_power_sampling_insufficient"):quality("unavailable","np_continuous_window_insufficient");
+  r.quality={movingTime:movingQuality,movingSpeed:movingQuality,elapsedTime:elapsedQuality,timerTime:timerQuality,power:sensorQuality(r.power,coverage.power,"power_coverage_insufficient"),np:npQuality,cadence:sensorQuality(r.cadence,coverage.cadence,"cadence_coverage_insufficient"),heartRate:sensorQuality(r.hr,coverage.heartRate,"heart_rate_coverage_insufficient"),gain:movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):finite(r.gain)?quality("estimated","smoothed_elevation"):quality("unavailable","elevation_evidence_insufficient")};
+  r.coverage=coverage;
+ }
+ out.forEach((r,i)=>annotate(r,buckets[i],false));annotate(result,overall,true);
+ const movingStatuses=out.map(r=>r.quality.movingTime.status);
+ const dataQuality=result.quality.movingTime.status==="conflicting"?"conflicting":movingStatuses.some(x=>x==="conflicting")?"conflicting":movingStatuses.some(x=>x==="partial"||x==="unavailable")?(out.some(r=>finite(r.moving))?"partial":result.quality.movingTime.status):result.quality.movingTime.status==="estimated"||movingStatuses.includes("estimated")?"estimated":result.quality.movingTime.status;
+ return {quality:{status:dataQuality,scope:"moving_metrics",reasons:result.quality.movingTime.reasons},rows:out,overall:result,movingBasis:reliableTimer?"timer-assisted":sampleFallback?"sample-estimate":"unverified",basis:!result.complete?"部分移动时间无法核实；仅显示可计算的路段":sampleFallback?"无设备计时器；≈ 表示根据记录采样估算移动时间":out.some(r=>r.estimated)||result.estimated?"排除停车与暂停；≈ 表示采样间隔或移动状态估算":"仅按移动距离与移动时间计算",reliableTimer,estimated:out.some(r=>r.estimated)||result.estimated,source:"FIT",checks};
 }
 function legacy(a,km){
  const splits=a.splits||[];if(!splits.length)return null;
@@ -172,21 +276,29 @@ function legacy(a,km){
   }
  }
  if(secs>0)out.push({start,end,seconds:secs,speed:(end-start)*3600/secs});
- return {rows:out,basis:"历史分段时间（可能含暂停）",source:"历史分段",partial:finite(a.distance)&&end<a.distance-.03};
+ const partial=finite(a.distance)&&end<a.distance-.03;
+ for(const r of out)r.quality={movingTime:quality("unavailable","legacy_time_basis_unknown"),movingSpeed:quality("unavailable","legacy_time_basis_unknown"),legacyTime:quality("estimated","legacy_time_basis_unknown")};
+ return {rows:out,quality:quality(partial?"partial":"unavailable","legacy_time_basis_unknown"),basis:"历史分段时间（可能含暂停）",source:"历史分段",partial};
 }
-function results(a,km){return a.cyclingRaw?analyze(a.cyclingRaw,km):legacy(a,km)}
+function results(a,km){return a.cyclingRaw?analyzeStream(activityStream(a.cyclingRaw),km):legacy(a,km)}
 function timeLabel(s){if(!finite(s)||s<0)return "—";s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),ss=String(s%60).padStart(2,"0");return h?`${h}:${String(m).padStart(2,"0")}:${ss}`:`${m}:${ss}`}
 const fmt=(x,d=0)=>finite(x)?x.toFixed(d):"—";
 const labelKm=x=>Number(x.toFixed(2)).toString();
 let selectedKm=5,mode="basic";
+function qualityNote(data){
+ if(!data||data.source!=="FIT")return "";
+ const status=data.quality?.status;
+ const labels={estimated:"含估算值（≈）",partial:"部分分段数据不足",unavailable:"移动时间依据不足",conflicting:"数据冲突，相关计算已停用"};
+ return labels[status]?" 数据质量："+labels[status]+"。":"";
+}
 function renderSplits(a){
- const data=results(a,selectedKm);
+ const data=a.cyclingRaw?displayAnalysis(a.cyclingRaw,selectedKm):legacy(a,selectedKm);
  const header=`<section class="section cycling-splits" id="cycling-splits"><div class="spread"><h2 class="section-title">分段均速</h2></div><div class="filter-line" style="margin:12px 0;gap:6px;flex-wrap:wrap">${DISTANCES.map(k=>`<button class="pill ${k===selectedKm?"active":""}" onclick="MOTIONCycling.select(${k})" aria-pressed="${k===selectedKm}">${k} km</button>`).join("")}</div><div class="filter-line" style="margin:8px 0;gap:6px"><button class="pill ${mode==="basic"?"active":""}" onclick="MOTIONCycling.view('basic')">基础表现</button><button class="pill ${mode==="training"?"active":""}" onclick="MOTIONCycling.view('training')">训练分析</button></div>`;
  const status=refreshState.get(a.id),refresh=needsRefresh(a)?`<p id="cycling-refresh-status" class="helper" aria-live="polite">${status==="failed"?"原始数据更新失败。":status==="busy"?"正在自动更新原始数据…":"正在准备原始数据更新…"}</p>${status==="failed"?`<button class="soft-btn" onclick="MOTIONCycling.enrich()" style="margin-top:8px">重试</button>`:""}`:"";
  if(!data?.rows.length)return header+`<div class="card p18"><p class="helper">尚无可用分段数据。</p>${refresh}</div></section>`;
  const training=mode==="training",heads=training?["路段 km","均功率 W","NP W","踏频 rpm","心率 bpm","爬升 m"]:(data.source==="FIT"?["路段 km","移动时间","均速 km/h"]:["路段 km","历史用时","历史均速 km/h"]);
- const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[fmt(r.power),fmt(r.np),fmt(r.cadence),fmt(r.hr),fmt(r.gain)]:[`${r.estimated&&finite(r.seconds)?"≈":""}${timeLabel(r.seconds)}`,`${r.estimated&&finite(r.speed)?"≈":""}${fmt(r.speed,1)}`])]);
- return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 至少10分钟且采样充分。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}</p>${refresh}</div></section>`;
+ const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[[r.power,"power"],[r.np,"np"],[r.cadence,"cadence"],[r.hr,"heartRate"],[r.gain,"gain"]].map(([value,key])=>(finite(value)&&isApproximate(r.quality?.[key])?"≈":"")+fmt(value)):[`${(r.estimated||isApproximate(r.quality?.movingTime))&&finite(r.seconds)?"≈":""}${timeLabel(r.seconds)}`,`${(r.estimated||isApproximate(r.quality?.movingSpeed))&&finite(r.speed)?"≈":""}${fmt(r.speed,1)}`])]);
+ return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 至少10分钟且采样充分。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}</p>${refresh}</div></section>`;
 }
 function gradeSeries(raw){
  const points=[];
@@ -208,8 +320,9 @@ function gradeChart(a){
  return `<div class="card p18 section metric-chart"><div class="micro">GRADE · 坡度</div><p class="chart-caption">根据海拔与距离估算 · 非瞬时坡度</p><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="骑行坡度与距离曲线"><line x1="${pad}" x2="${W-pad}" y1="${H/2}" y2="${H/2}" stroke="#ead7e1"/><path d="${path}" fill="none" stroke="#9b87b3" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="chart-labels"><span>0 km · 0% 基准线</span><span>${xmax.toFixed(1)} km</span></div></div>`;
 }
 function summaryFields(a){
- const data=analyze(a.cyclingRaw,5),r=data?.overall;
- const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",finite(r?.speed)?(r.estimated?"≈":"")+fmt(r.speed,1)+" km/h":"—"],["移动时间",finite(r?.seconds)?(r.estimated?"≈":"")+timeLabel(r.seconds):"—"],[finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],["计时时间",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",finite(r?.power)?fmt(r.power)+" W":"—"],["标准化功率",finite(r?.np)?fmt(r.np)+" W":"—"],["平均踏频",finite(r?.cadence)?fmt(r.cadence)+" rpm":"—"],["平均心率",finite(r?.hr)?fmt(r.hr)+" bpm":"—"],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
+ const data=displayAnalysis(a.cyclingRaw,5),r=data?.overall;
+ const displayMetric=(key,value,format)=>!finite(value)?"—":(isApproximate(r?.quality?.[key])?"≈":"")+format(value);
+ const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",displayMetric("movingSpeed",r?.speed,v=>fmt(v,1)+" km/h")],["移动时间",displayMetric("movingTime",r?.seconds,timeLabel)],[r?.quality?.elapsedTime?.status==="conflicting"?"记录跨度（设备总耗时冲突）":finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],[r?.quality?.timerTime?.status==="conflicting"?"设备计时（冲突）":finite(r?.timer??a.cyclingRaw?.timer)?"计时时间":"历史记录时长",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",displayMetric("power",r?.power,v=>fmt(v)+" W")],["标准化功率",displayMetric("np",r?.np,v=>fmt(v)+" W")],["平均踏频",displayMetric("cadence",r?.cadence,v=>fmt(v)+" rpm")],["平均心率",displayMetric("heartRate",r?.hr,v=>fmt(v)+" bpm")],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
  if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);if(!finite(r?.np)&&finite(a.cyclingRaw?.np))fields.push(["设备 NP（原始）",fmt(a.cyclingRaw.np)+" W"]);
  return fields;
 }
@@ -232,15 +345,15 @@ async function enrich(id=state.activityID,automatic=false){
   const next={...a};
   for(const k of ["cyclingRaw","power","cadenceSeries","powerSeries","speedSeries","distanceTimeSeries","routeTimedPoints","routePoints","altitudeSeries","hrSeries","splits","fitChecked","fitDecoder","distance","gain","cal","hr"])if(copy[k]!=null)next[k]=copy[k];
   const previous={...a};Object.assign(a,next);
-  try{await storeActivity(a)}catch(e){for(const k of Object.keys(a))if(!(k in previous))delete a[k];Object.assign(a,previous);throw e}
+  try{await storeActivity(a,{requireIndexedDB:true})}catch(e){for(const k of Object.keys(a))if(!(k in previous))delete a[k];Object.assign(a,previous);throw e}
   if(!state.manual.includes(a)||a.type!=="cycle")return;
-  refreshState.delete(id);
+  clearActivityStream();refreshState.delete(id);
   if(state.activityID===id&&state.overlay==="activity"){const old=document.querySelector(".overlay")?.scrollTop||0;showOverlay();const overlay=document.querySelector(".overlay");if(overlay)overlay.scrollTop=old}
  }catch(e){refreshState.set(id,"failed");if(state.activityID===id&&state.overlay==="activity")replacePanel();console.warn("Cycling FIT refresh failed",e)}
- finally{if(refreshState.get(id)==="busy")refreshState.delete(id)}
+ finally{if(refreshState.get(id)==="busy")refreshState.delete(id);if(state.overlay!=="activity"||state.activityID!==id)clearActivityStream()}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
-const api={rawChart,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
-if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
+const api={rawChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
+if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
 return api;
 })();

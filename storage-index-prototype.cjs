@@ -26,20 +26,20 @@ function project(full,revision){
  return {id:full.id,revision,summary,available};
 }
 function createModel(records=[]){
- let full=new Map(),index=new Map();
+ let full=new Map(),index=new Map(),revisions=new Map();
  for(const row of records){
   if(full.has(row.id))throw Error("duplicate id");
-  full.set(row.id,clone(row));index.set(row.id,project(row,1));
+  full.set(row.id,clone(row));index.set(row.id,project(row,1));revisions.set(row.id,1);
  }
  function transaction(operations,failAt=-1){
   // Staged copies model all-or-nothing commit; not a real IndexedDB test.
-  const f=new Map(full),s=new Map(index);
+  const f=new Map(full),s=new Map(index),r=new Map(revisions);
   for(let i=0;i<operations.length;i++){
    if(i===failAt)throw Error("injected transaction failure");
    const op=operations[i],row=f.get(op.id),entry=s.get(op.id);
    if(op.kind==="insert"){
     if(row||op.full?.id!==op.id)throw Error("insert conflict");
-    const value=clone(op.full);f.set(op.id,value);s.set(op.id,project(value,1));continue;
+    const value=clone(op.full),rev=(r.get(op.id)||0)+1;f.set(op.id,value);s.set(op.id,project(value,rev));r.set(op.id,rev);continue;
    }
    if(!row||!entry||op.expectedRevision!==entry.revision)throw Error("revision conflict");
    if(op.kind==="delete"){f.delete(op.id);s.delete(op.id);continue}
@@ -53,11 +53,11 @@ function createModel(records=[]){
     if(!scalarFields.includes(key)||key==="id")throw Error("unsupported remove");
     delete next[key];
    }
-   f.set(op.id,next);s.set(op.id,project(next,entry.revision+1));
+   f.set(op.id,next);s.set(op.id,project(next,entry.revision+1));r.set(op.id,entry.revision+1);
   }
-  full=f;index=s;
+  full=f;index=s;revisions=r;
  }
- return {list:()=>[...index.values()].map(clone),read:id=>full.has(id)?clone(full.get(id)):null,exportFull:()=>[...full.values()].map(clone),transaction,rebuild(){index=new Map([...full.values()].map(row=>[row.id,project(row,index.get(row.id)?.revision||1)]))}};
+ return {list:()=>[...index.values()].map(clone),read:id=>full.has(id)?clone(full.get(id)):null,exportFull:()=>[...full.values()].map(clone),transaction,rebuild(){index=new Map([...full.values()].map(row=>[row.id,project(row,revisions.get(row.id))]))}};
 }
 function fixture(i){
  const base={id:"synthetic-"+i,date:"2026-01-01",start:"2026-01-01T10:00:00",title:"Synthetic activity",source:"Synthetic",sourceKey:"synthetic:"+i,minutes:77,distance:32};
@@ -106,6 +106,7 @@ function tests(){
  check(fails(()=>m.transaction([{kind:"insert",id:ride.id,full:ride}])),"duplicate insert rejected");
  m.transaction([{kind:"insert",id:run.id,full:run}]);
  check(same(m.read(run.id),run),"restore exact ID and data");
+ check(m.list().find(r=>r.id===run.id).revision===2&&fails(()=>m.transaction([{kind:"patch",id:run.id,expectedRevision:1,set:{title:"Deleted old version"}}])),"delete and reinsert invalidates stale writer");
  const fullBefore=m.exportFull(),indexBefore=m.list();m.rebuild();
  check(same(m.exportFull(),fullBefore)&&same(m.list(),indexBefore),"rebuild derived index without touching records");
  return count;

@@ -1,5 +1,5 @@
 # MOTION. Metrics Specification V1.0 — working baseline
-Status: Personal RC6 B02 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
+Status: Personal RC7 B03 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
 
 ## Metric contracts
 | Metric | Source and policy |
@@ -8,9 +8,9 @@ Status: Personal RC6 B02 candidate; synthetic regression and independent real FI
 | Timer | FIT session timer and start/stop reconciliation; no fabricated timer when absent. |
 | Moving | Exclude recorded pauses and stationary intervals; estimate from corroborated samples with uncertainty checks. Strava is a reference, not an identical algorithm. |
 | Moving speed | Effective distance km / moving seconds × 3600. 5/10/20/30 km splits share one stream. |
-| Average power | Time-weighted moving power; recorded zero included, missing is not zero; 95% coverage gate. Device average remains separate if needed. |
-| Cadence | Time-weighted positive cadence, known cadence coverage gate; not Garmin settings equivalence. |
-| HR | Time-weighted moving valid positive HR with 95% coverage gate. |
+| Average power | Time-weighted moving power; recorded zero included, missing is not zero; 95% coverage gate. Session display prefers valid device power; split/derived analysis remains time-weighted moving power. |
+| Cadence | Session display prefers valid device cadence; split calculation is time-weighted positive cadence, known coverage gate. |
+| HR | Session display prefers valid device HR; derived HR uses moving valid positive samples with 95% coverage gate. |
 | Elevation | Device activity ascent; split gain estimated independently from run-local median smoothing and a provisional 0.5 m deadband; no forced reconciliation to device total. |
 | Session NP | Prefer validated FIT session NP (0–5000 W); otherwise calculated moving NP with explicit source label. |
 | Split NP | Independent 30-second rolling mean, fourth-power mean, fourth root. Reset windows at stops and pauses; minimum one complete window. Under 10 minutes: advisory only; TrainingPeaks cautions about short NP, especially under 10–20 min. |
@@ -40,3 +40,8 @@ Real benchmark pending: compare same original FIT against Garmin session NP, Str
 - Process only continuous moving intervals with two valid elevation endpoints, no mixed pause/unknown state, and timestamp gap <=10 s. Median of up to five samples, isolated per valid run. Reset anchor at pauses, gaps and missing elevation. Emit positive anchor crossings >=0.5 m, reset on negative crossings <=-0.5 m. Small residuals are not fabricated. Allocate an emitted rise to its crossing interval and proportionally if that interval crosses a split; all split resolutions share the same stream.
 - Require >=95% elevation-valid moving time and distance per bucket; missing evidence is not zero. Partial coverage is labelled in metadata; complete coverage remains an estimate. Device ascent remains unchanged. This is not Garmin's algorithm.
 - Local independent FIT analysis: 4,604 records with enhanced altitude; 0.4/0.5/0.8/1/3 m candidates produce 121/109/97.8/89/36 m; device 113 m. One mostly flat ride only, no broad calibration. No raw personal data committed. Test flat jitter, sustained slope, isolated spike, pause offset, missing coverage, split conservation.
+
+## B03 source priority
+- Session distance, elapsed, timer, average power, cadence, HR, NP, ascent and calories prefer validated FIT session values where available. Keep raw distance in metres, speed in m/s, time in seconds; convert only for display. Preserve valid zero, reject invalid sentinel values. Separate device timer/elapsed conflicts from derived moving metrics.
+- Moving speed, moving time, stop time and arbitrary distance splits remain independently derived. Device total distance can differ from effective split distance; never stretch splits to match. Do not label legacy average speed as device speed. A source note groups fields by device, derived or legacy.
+- Existing v2 records already contain original session distance, power, cadence and NP. New imports retain extra session fields (ascent, HR, calories, speed); older activity-level ascent/calories remain labelled historical unless source metadata is available. No automatic reimport or database schema change; no fabricated device provenance. Calculated ascent used if neither session nor historical ascent is available. Source selection is read-only.

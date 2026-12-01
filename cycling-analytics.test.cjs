@@ -39,7 +39,7 @@ const count=(function runTests(api){
  test(api.needsRefresh({type:"cycle",sourceKey:"garmin:12"})&&!api.needsRefresh({type:"run",sourceKey:"garmin:12"}),"cycling-only migration");
  test(!api.needsRefresh({type:"cycle",sourceKey:"garmin:12",cyclingRaw:{version:2,samples:[[0,0]]}}),"no repeat after migration");
  test(api.needsRefresh({type:"cycle",cyclingRaw:{version:1,fitBase64:"abc",samples:[[0,0]]}}),"local FIT migration");
- test(api.summaryFields({type:"cycle",cyclingRaw:stop,distance:12,power:999}).find(x=>x[0]==="平均功率")[1]==="100 W","summary uses segment calculation, not device avg");
+ test(api.summaryFields({type:"cycle",cyclingRaw:stop,distance:12,power:999}).find(x=>x[0]==="平均功率")[1]==="100 W","summary uses derived power if no FIT device average");
  test(api.timeLabel(0)==="0:00","zero stop display");
  
  // Reproduce the screenshot's shape with synthetic distances, two sparse areas
@@ -267,6 +267,28 @@ const count=(function runTests(api){
  test(near(elevTail.overall.gain,elevTail.rows.reduce((s,r)=>s+r.gain,0)),"tail split gain conservation");
  test(api.summaryFields({type:"cycle",cyclingRaw:elev(120,i=>20+i*.1),gain:113}).some(x=>x[0]==="累计爬升"&&x[1]==="113 m"),"device session ascent unchanged");
  test(api.renderSplits({type:"cycle",cyclingRaw:elev(120,i=>20+i*.1)},"training").includes("与设备总爬升口径不同"),"split estimate provenance visible");
+ }
+ // B03: per-field source priority; old FIT v2 records work without migration.
+ {
+ const activity={type:"cycle",cyclingRaw:{...raw,distance:36009.22,power:74,cadence:82,np:96,ascent:113,heartRate:141,calories:422,speed:7},distance:36,power:999,gain:12,hr:100,cal:33};
+ const fields=api.summaryFields(activity),get=label=>fields.find(x=>x[0]===label);
+ test(get("距离")[1]==="36.01 km"&&get("距离")[2]==="device","device distance preferred");
+ test(get("平均功率")[1]==="74 W"&&get("平均功率")[2]==="device","FIT average power preferred");
+ test(get("平均踏频")[1]==="82 rpm"&&get("平均踏频")[2]==="device","FIT cadence preferred");
+ test(get("平均心率")[1]==="141 bpm"&&get("累计爬升")[1]==="113 m","session HR and ascent preferred");
+ test(api.summaryCalories(activity).value===422&&api.summaryCalories(activity).source==="device","session calories preferred");
+ test(get("移动均速")[1]==="36.0 km/h"&&get("移动均速")[2]==="derived","moving speed independent");
+ test(get("移动时间")[1]==="1:00:00"&&get("移动时间")[2]==="derived","moving time independent");
+ test(api.summarySourceNote(fields).includes("设备原始：距离")&&api.summarySourceNote(fields).includes("独立计算：移动均速"),"source groups displayed");
+ test(api.summaryFields({...activity,cyclingRaw:{...raw,power:0,cadence:0}}).find(x=>x[0]==="平均功率")[1]==="0 W","device zero valid");
+ const fallback=api.summaryFields({...activity,cyclingRaw:{...raw,power:65535,heartRate:255,ascent:65535}});
+ test(fallback.find(x=>x[0]==="平均功率")[1]==="100 W"&&fallback.find(x=>x[0]==="平均功率")[2]==="derived","invalid FIT power never used");
+ test(fallback.find(x=>x[0]==="累计爬升")[1]==="12 m"&&fallback.find(x=>x[0]==="累计爬升")[2]==="legacy","legacy ascent not falsely labelled device");
+ const decoded=api.fromDecoded({rows:[],session:{totalDistance:31970,avgPower:74,avgCadence:82,totalAscent:113,avgHeartRate:255,totalCalories:422,enhancedAvgSpeed:7}});
+ test(decoded.power===74&&decoded.cadence===82&&decoded.ascent===113&&decoded.heartRate===null&&decoded.calories===422&&decoded.speed===7,"new FIT summary fields preserved");
+ test(api.summaryCalories({cyclingRaw:{calories:0},cal:20}).value===0,"zero calories preserved");
+ const before=JSON.stringify(activity);api.summaryFields(activity);test(before===JSON.stringify(activity),"source selection does not mutate historical record");
+ test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,power:74}}).filter(x=>x[0].includes("平均功率")).length===1,"one average power field");
  }
  return count;
 })(api);console.log(count+' cycling assertions passed');

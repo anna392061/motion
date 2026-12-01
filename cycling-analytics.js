@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.12; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.13; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -111,6 +111,19 @@ function chartRuns(rows,index,scale,min,max,events,gap){
  }
  return {points,runCount:run+1,min:points.length?low:null,max:points.length?high:null,xMin:ordered[0]?.[0]??null,xMax:ordered.at(-1)?.[0]??null};
 }
+function extremaIndices(points,limit){
+ const budget=Math.max(4,Math.min(380,Math.floor(limit)||380));
+ if(points.length<=budget)return points.map((_,i)=>i);
+ const n=points.length-2,buckets=Math.floor((budget-2)/2),out=[0];
+ for(let b=0;b<buckets;b++){
+  const lo=1+Math.floor(b*n/buckets),hi=1+Math.floor((b+1)*n/buckets);
+  if(lo>=hi)continue;
+  let low=lo,high=lo;
+  for(let j=lo+1;j<hi;j++){if(points[j][1]<points[low][1])low=j;if(points[j][1]>points[high][1])high=j}
+  if(low===high)out.push(low);else if(low<high)out.push(low,high);else out.push(high,low);
+ }
+ out.push(points.length-1);return out;
+}
 function sampleChartRuns(points,limit=380){
  if(points.length<=limit)return points.map(p=>p.slice());
  // Preserve both endpoints of every run when they fit the global point
@@ -123,10 +136,11 @@ function sampleChartRuns(points,limit=380){
   if(i>0&&points[i][2]!==points[i-1][2]){required.add(i-1);required.add(i)}
  }
  required.add(low);required.add(high);
- const indexed=points.map((p,i)=>[i,p[1]]);
- if(required.size>limit)return extremaSeries(indexed,limit).map(p=>points[p[0]].slice());
+ // Direct index selection: identical extrema buckets and tie order, without
+ // allocating two full-length temporary arrays of [index,value] pairs.
+ if(required.size>limit)return extremaIndices(points,limit).map(i=>points[i].slice());
  const room=limit-required.size;
- if(room>=4)for(const p of extremaSeries(indexed,room))required.add(p[0]);
+ if(room>=4)for(const i of extremaIndices(points,room))required.add(i);
  return [...required].sort((a,b)=>a-b).map(i=>points[i].slice());
 }
 // B06: chart-only projection using accepted moving-time analysis.
@@ -186,8 +200,21 @@ function metricChartSeries(a,key,axis="elapsed"){
  const elapsedMatches=hasRaw&&finite(a.cyclingRaw.elapsed)&&finite(span)&&Math.abs(a.cyclingRaw.elapsed-span)<.01;
  return {points,source:hasRaw?"raw":"legacy",count:result.points.length,min:result.min,max:result.max,xMin:result.xMin,xMax:result.xMax,runCount:result.runCount,shownRuns:new Set(points.map(p=>p[2])).size,gapThreshold:gap,axis:timeline?"moving":"elapsed",elapsedMatches,estimated:!!timeline?.estimated,unmapped:timeline?.unmapped||0};
 }
+// Cache only compact display series for the current viewed activity.
+// Public metricChartSeries remains fresh; no full-resolution chart cache.
+function displayChartSeries(a,key,axis){
+ const raw=a?.cyclingRaw;
+ if(!raw?.samples?.length||!CHART_FIELDS[key]||!["moving","elapsed"].includes(axis))return metricChartSeries(a,key,axis);
+ // The overview/summary normally establishes the stream before chart render.
+ // Do not build a movement stream merely to cache an isolated elapsed chart.
+ if(axis==="moving")activityStream(raw);
+ if(!matchesStream(raw))return metricChartSeries(a,key,axis);
+ const cache=streamCache,tag=key+":"+axis;
+ if(!cache.charts.has(tag))cache.charts.set(tag,metricChartSeries(a,key,axis));
+ return cache.charts.get(tag);
+}
 function metricChart(a,key,title,unit,color="#b96182",axis=chartAxis){
- const data=metricChartSeries(a,key,axis);
+ const data=displayChartSeries(a,key,axis);
  const wrap=html=>'<div data-motion-chart="'+key+'">'+html+'</div>';
  if(!data.points.length)return wrap("");
  const digits=key==="speed"?1:0;
@@ -346,14 +373,16 @@ function buildActivityStream(raw){
 // replaced on import/refresh; openActivity also explicitly clears this cache.
 let streamCache=null;
 function clearActivityStream(){streamCache=null}
+function rawSignature(raw){return [raw.samples,raw.samples?.length,raw.events,raw.events?.length,raw.timer,raw.elapsed,raw.distance]}
+function matchesStream(raw){return !!raw&&streamCache?.raw===raw&&rawSignature(raw).every((v,i)=>Object.is(v,streamCache.signature[i]))}
 function activityStream(raw){
  if(!raw){clearActivityStream();return null}
- const signature=[raw.samples,raw.samples?.length,raw.events,raw.events?.length,raw.timer,raw.elapsed,raw.distance];
- if(streamCache?.raw===raw&&signature.every((v,i)=>Object.is(v,streamCache.signature[i])))return streamCache.stream;
+ if(matchesStream(raw))return streamCache.stream;
+ const signature=rawSignature(raw);
  const diag=typeof window!=="undefined"?window.MOTIONDiagnostics:null,mark=diag?.begin("cycling-stream");
  const stream=buildActivityStream(raw);
  diag?.end(mark,raw.samples?.length);
- streamCache={raw,signature,stream,analyses:new Map()};return stream;
+ streamCache={raw,signature,stream,analyses:new Map(),charts:new Map()};return stream;
 }
 // Keep at most four compact results for the current record; public analysis
 // stays fresh so callers cannot mutate the internal cached display data.
@@ -569,7 +598,9 @@ function gradeData(raw){
 }
 function gradeSeries(raw){return gradeData(raw).points}
 function gradeChart(a){
- const data=gradeData(a.cyclingRaw),points=data.points,valid=points.filter(p=>finite(p[1]));
+ const raw=a.cyclingRaw;activityStream(raw);
+ const cache=matchesStream(raw)?streamCache:null;
+ const data=cache?(cache.gradeDisplay??=gradeData(raw)):gradeData(raw),points=data.points,valid=points.filter(p=>finite(p[1]));
  if(!valid.length)return "";
  const xmax=data.total,W=340,H=154,left=38,right=12,top=12,bottom=24;
  const maxAbs=valid.reduce((m,p)=>Math.max(m,Math.abs(p[1])),0);

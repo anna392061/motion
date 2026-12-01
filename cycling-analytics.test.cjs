@@ -215,9 +215,9 @@ const count=(function runTests(api){
  const irregular={...raw,samples:raw.samples.filter((_,i)=>i%5===0||i%5===2)};
  test(near(api.analyze(irregular,5).overall.np,100),"irregular 2-3s records");
  const longGap={...raw,samples:raw.samples.filter((_,i)=>i<100||i>105)};
- test(api.analyze(longGap,5).overall.np===null,"6s unsupported gap not bridged");
+ test(near(api.analyze(longGap,5).overall.np,100)&&api.analyze(longGap,5).overall.quality.np.reasons.includes("np_valid_windows_only"),"6s gap excluded not bridged");
  const dropout={...irregular,samples:irregular.samples.map((x,i)=>i===40?[...x.slice(0,3),null,...x.slice(4)]:x)};
- test(api.analyze(dropout,5).overall.np===null,"missing endpoint not invented");
+ test(near(api.analyze(dropout,5).overall.np,100)&&api.analyze(dropout,5).overall.npStats.timeCoverage<1,"missing endpoint excluded not invented");
  const variable={...raw,samples:raw.samples.map((x,i)=>[...x.slice(0,3),i%60<30?50:200,...x.slice(4)])};
  const values=variable.samples.slice(0,-1).map(x=>x[3]);let total=0;for(let i=0;i<=values.length-30;i++)total+=(values.slice(i,i+30).reduce((s,v)=>s+v,0)/30)**4;
  test(near(api.analyze(variable,5).overall.np,(total/(values.length-29))**.25),"variable power independent rolling reference");
@@ -227,5 +227,24 @@ const count=(function runTests(api){
  test(dev.filter(x=>x[0].startsWith("标准化功率")).length===1&&dev.some(x=>x[0]==="标准化功率（设备）"&&x[1]==="96 W"),"one device-first summary");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,np:65535}}).some(x=>x[0]==="标准化功率（计算）"&&x[1]==="100 W"),"invalid device NP uses computed");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,np:0}}).some(x=>x[0]==="标准化功率（设备）"&&x[1]==="0 W"),"zero device NP preserved");
+ // B01: synthetic resume dropout fixture, no private FIT data.
+ const resume={samples:Array.from({length:1261},(_,i)=>[i,(i<=600?i:i<660?600:i-60)*10,i>=600&&i<660?0:10,i===660?null:100,80,120,20]),timer:1200,events:[{t:0,action:"start"},{t:600,action:"stop"},{t:660,action:"start"},{t:1260,action:"stop"}]};
+ const res=api.analyze(resume,5);
+ test(near(res.overall.np,100)&&res.rows.every(r=>near(r.np,100)),"resume dropout restores all eligible splits");
+ test(res.overall.npStats.validWindows===1141&&res.overall.npStats.potentialWindows===1142,"resume window counts no cross-pause window");
+ test(res.overall.quality.np.status==="partial"&&res.overall.npStats.timeCoverage<1,"resume NP provenance");
+ const missingOften={...raw,samples:raw.samples.map((x,i)=>i%35===0?[...x.slice(0,3),null,...x.slice(4)]:x)};
+ test(api.analyze(missingOften,5).overall.np===null,"frequent dropouts fail window coverage");
+ const missingBlock={...raw,samples:raw.samples.map((x,i)=>i>=1000&&i<1300?[...x.slice(0,3),null,...x.slice(4)]:x)};
+ test(api.analyze(missingBlock,5).overall.np===null,"long dropout fails duration coverage");
+ const missingOne={...raw,samples:raw.samples.map((x,i)=>i===100?[...x.slice(0,3),null,...x.slice(4)]:x)};
+ const single=api.analyze(missingOne,5).overall;
+ test(single.npStats.validWindows===3540&&single.npStats.potentialWindows===3571,"single missing sample excludes both adjacent seconds and affected windows");
+ test(near(single.np,100),"isolated dropout preserves constant power NP");
+ test(api.renderSplits({type:"cycle",cyclingRaw:missingOne},"training").includes("仅使用有效连续功率窗口"),"partial window disclosure");
+ const insufficient=tiny(30);insufficient.samples[15][3]=null;
+ test(api.analyze(insufficient,5).overall.np===null,"short interrupted interval cannot fabricate a window");
+ const shortGap=tiny(300);shortGap.samples[150][3]=null;
+ test(api.analyze(shortGap,5).overall.np===null,"high time coverage but insufficient valid windows");
  return count;
 })(api);console.log(count+' cycling assertions passed');

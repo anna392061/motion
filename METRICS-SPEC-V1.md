@@ -1,5 +1,5 @@
 # MOTION. Metrics Specification V1.0 — working baseline
-Status: Personal RC3 candidate; synthetic verification only. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
+Status: Personal RC5 B01 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
 
 ## Metric contracts
 | Metric | Source and policy |
@@ -17,8 +17,8 @@ Status: Personal RC3 candidate; synthetic verification only. Applies to current 
 
 ## NP evidence policy (MOTION-specific, subject to real benchmark)
 - Reliable timer required for calculated NP. Do not conflate device timer, elapsed and moving time.
-- Missing endpoints, uncertain intervals, mixed pauses and gaps above 5 seconds block calculation in the affected bucket. For 3–5 seconds require corroborated movement, or corroborated slow pedalling. Previous valid power held across bounded interval; mark reconstructed power when interval exceeds one second. This is an approximation, not a Garmin-published reconstruction formula. Two valid endpoints cannot prove no sensor dropout in between.
-- Maintain strict missing-power safeguards; do not invent zero. A 30-second window never bridges a confirmed pause or stationary interval. Splits calculate their own windows, rather than inheriting prior split history. Short NP is not a training load recommendation.
+- Missing endpoints, uncertain intervals, mixed pauses and gaps above 5 seconds invalidate the affected power intervals and reset actual windows; they do not automatically invalidate the entire bucket. For 3–5 seconds require corroborated movement, or corroborated slow pedalling. Previous valid power held across bounded interval; mark reconstructed power when interval exceeds one second. This is an approximation, not a Garmin-published reconstruction formula. Two valid endpoints cannot prove no sensor dropout in between.
+- Require at least 95% NP-valid moving seconds and 90% complete rolling-window coverage, plus at least one valid 30-second window. Potential windows are counted separately per moving run; actual windows never cross invalid power. Thresholds are conservative MOTION policy, not vendor rules. Maintain missing-power safeguards; do not invent zero. A 30-second window never bridges a confirmed pause or stationary interval. Splits calculate their own windows, rather than inheriting prior split history. Short NP is not a training load recommendation.
 - Preserve original FIT and quality metadata. Numerical cells have no approximation glyph; group limitations in helper text. Source label distinguishes device from computed NP.
 - Strava Weighted Average Power is a distinct metric; do not treat it as Garmin NP.
 

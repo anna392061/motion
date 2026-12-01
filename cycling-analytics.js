@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.8; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.9; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -87,19 +87,84 @@ function extremaSeries(points,limit=380){
  out.push(clean.at(-1));return out;
 }
 const CHART_FIELDS={speed:[2,"speedSeries",3.6,0,100],power:[3,"powerSeries",1,0,5000],cadence:[4,"cadenceSeries",1,0,300],heartRate:[5,"hrSeries",1,1,254],elevation:[6,"altitudeSeries",1,-1000,10000]};
+// B05: assign discontinuity identifiers before downsampling. Keep the
+// recorded zero values; a missing sensor reading is never treated as zero.
+function chartRuns(rows,index,scale,min,max,events,gap){
+ const ordered=rows.filter(p=>Array.isArray(p)&&finite(p[0]));
+ if(ordered.some((p,i)=>i>0&&p[0]<ordered[i-1][0]))ordered.sort((a,b)=>a[0]-b[0]);
+ const timers=(events||[]).filter(e=>finite(e.t)&&["start","stop"].includes(e.action)).sort((a,b)=>a.t-b.t);
+ let eidx=0,active=true,last=null,broken=true,run=-1,low=Infinity,high=-Infinity;
+ const points=[];
+ for(const row of ordered){
+  const t=row[0];
+  while(eidx<timers.length&&timers[eidx].t<=t){
+   const next=timers[eidx++].action==="start";
+   if(next!==active)broken=true;
+   active=next;
+  }
+  if(last!==null&&t-last>gap)broken=true;
+  last=t;
+  if(safe(row[index],min,max)===null){broken=true;continue}
+  if(broken){run++;broken=false}
+  const value=row[index]*scale;
+  points.push([t,value,run]);low=Math.min(low,value);high=Math.max(high,value);
+ }
+ return {points,runCount:run+1,min:points.length?low:null,max:points.length?high:null,xMin:ordered[0]?.[0]??null,xMax:ordered.at(-1)?.[0]??null};
+}
+function sampleChartRuns(points,limit=380){
+ if(points.length<=limit)return points.map(p=>p.slice());
+ // Preserve both endpoints of every run when they fit the global point
+ // budget, plus global extrema. In very fragmented records preserve
+ // global extrema and never connect samples from different runs.
+ const required=new Set([0,points.length-1]);let low=0,high=0;
+ for(let i=0;i<points.length;i++){
+  if(points[i][1]<points[low][1])low=i;
+  if(points[i][1]>points[high][1])high=i;
+  if(i>0&&points[i][2]!==points[i-1][2]){required.add(i-1);required.add(i)}
+ }
+ required.add(low);required.add(high);
+ const indexed=points.map((p,i)=>[i,p[1]]);
+ if(required.size>limit)return extremaSeries(indexed,limit).map(p=>points[p[0]].slice());
+ const room=limit-required.size;
+ if(room>=4)for(const p of extremaSeries(indexed,room))required.add(p[0]);
+ return [...required].sort((a,b)=>a-b).map(i=>points[i].slice());
+}
 function metricChartSeries(a,key){
  const def=CHART_FIELDS[key];if(!def)return {points:[],source:"unavailable"};
  const [index,legacy,scale,min,max]=def,raw=a?.cyclingRaw?.samples;
  const hasRaw=Array.isArray(raw)&&raw.length>0;
- const points=hasRaw?raw.filter(r=>Array.isArray(r)&&finite(r[0])&&safe(r[index],min,max)!==null).map(r=>[r[0],r[index]*scale]):(a?.[legacy]||[]).filter(p=>Array.isArray(p)&&finite(p[0])&&safe(p[1],min,max)!==null).map(p=>[p[0],p[1]*scale]);
- let low=Infinity,high=-Infinity;for(const p of points){low=Math.min(low,p[1]);high=Math.max(high,p[1])}
- return {points:extremaSeries(points),source:hasRaw?"raw":"legacy",count:points.length,min:points.length?low:null,max:points.length?high:null};
+ const rows=hasRaw?raw:Array.isArray(a?.[legacy])?a[legacy]:[];
+ // Legacy data was already decimated; avoid interpreting its normal
+ // sampling cadence as a dropout. Large gaps here are only inferred.
+ let gap=MAX_GAP;
+ if(!hasRaw){
+  const times=rows.filter(p=>Array.isArray(p)&&finite(p[0])).map(p=>p[0]).sort((a,b)=>a-b);
+  const steps=times.slice(1).map((t,i)=>t-times[i]).filter(t=>t>0).sort((a,b)=>a-b);
+  if(steps.length)gap=Math.max(MAX_GAP,steps[Math.floor(steps.length/2)]*3);
+ }
+ const result=chartRuns(rows,hasRaw?index:1,scale,min,max,hasRaw?a.cyclingRaw.events:[],gap);
+ const points=sampleChartRuns(result.points);
+ return {points,source:hasRaw?"raw":"legacy",count:result.points.length,min:result.min,max:result.max,xMin:result.xMin,xMax:result.xMax,runCount:result.runCount,shownRuns:new Set(points.map(p=>p[2])).size,gapThreshold:gap};
 }
-function metricChart(a,key,title,unit,color){
- const data=metricChartSeries(a,key);if(data.points.length<2)return "";
+function metricChart(a,key,title,unit,color="#b96182"){
+ const data=metricChartSeries(a,key);if(!data.points.length)return "";
  const digits=key==="speed"?1:0;
- const caption=(data.source==="raw"?"原始记录范围 ":"历史采样范围 ")+fmt(data.min,digits)+"–"+fmt(data.max,digits)+" "+unit;
- return graphSVG(data.points,title,unit,color).replace(/<p class="chart-caption">[^<]*<\/p>/,'<p class="chart-caption">'+caption+"</p>");
+ let caption=(data.source==="raw"?"原始记录范围 ":"历史采样范围 ")+fmt(data.min,digits)+"–"+fmt(data.max,digits)+" "+unit;
+ if(data.runCount>1)caption+=" · 记录间断处不连线";
+ if(data.source==="legacy")caption+=" · 历史采样，暂停信息可能不完整";
+ if(data.shownRuns<data.runCount)caption+=" · 部分零散区间未绘制";
+ const W=340,H=130,m=14,range=data.max-data.min,pad=range?range*.15:Math.max(.5,Math.abs(data.min)*.02);
+ const ylo=data.min-pad,yhi=data.max+pad;
+ const px=x=>m+(x-data.xMin)/(data.xMax-data.xMin||1)*(W-2*m);
+ const py=y=>H-m-(y-ylo)/(yhi-ylo)*(H-2*m);
+ let path="",dots="",previous=null;
+ for(let i=0;i<data.points.length;i++){
+  const p=data.points[i],x=px(p[0]).toFixed(1),y=py(p[1]).toFixed(1),start=p[2]!==previous;
+  path+=(start?"M":"L")+x+","+y+" ";
+  if(start&&data.points[i+1]?.[2]!==p[2])dots+='<circle cx="'+x+'" cy="'+y+'" r="1.8" fill="'+color+'"/>';
+  previous=p[2];
+ }
+ return '<div class="card p18 section metric-chart"><div class="micro">'+title+'</div><p class="chart-caption">'+caption+'</p><svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+title+'真实数据曲线"><line x1="'+m+'" x2="'+(W-m)+'" y1="'+(H-m)+'" y2="'+(H-m)+'" stroke="#ead7e1"/><path d="'+path.trim()+'" fill="none" stroke="'+color+'" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>'+dots+'</svg><div class="chart-labels"><span>开始</span><span>记录跨度 '+timeLabel(data.xMax-data.xMin)+'</span></div></div>';
 }
 // Calculate elevation once across continuous observed movement runs.
 function assignElevationGain(intervals){

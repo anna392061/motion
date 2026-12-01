@@ -267,17 +267,16 @@ function smallMedian(values,lo,hi,scratch){
  return scratch[Math.floor(n/2)];
 }
 function assignElevationGain(intervals){
- let run=[];const scratch=new Array(5);
+ let run=[];
  function flush(){
   if(!run.length)return;
-  const elevations=new Array(run.length+1);elevations[0]=run[0].alt0;
-  for(let i=0;i<run.length;i++)elevations[i+1]=run[i].alt1;
-  const median=i=>smallMedian(elevations,Math.max(0,i-2),Math.min(elevations.length,i+3),scratch);
-  let anchor=median(0);
-  for(let i=1;i<elevations.length;i++){
-   const value=median(i),q=run[i-1],diff=value-anchor;q.gain=0;
-   if(diff>=ELEVATION_DEADBAND-1e-8){q.gain=diff;anchor=value}
-   else if(diff<=-ELEVATION_DEADBAND+1e-8)anchor=value;
+  const elevations=[run[0].alt0,...run.map(q=>q.alt1)];
+  const smooth=elevations.map((_,i)=>{const s=elevations.slice(Math.max(0,i-2),i+3).sort((a,b)=>a-b);return s[Math.floor(s.length/2)]});
+  let anchor=smooth[0];
+  for(let i=1;i<smooth.length;i++){
+   const q=run[i-1],diff=smooth[i]-anchor;q.gain=0;
+   if(diff>=ELEVATION_DEADBAND-1e-8){q.gain=diff;anchor=smooth[i]}
+   else if(diff<=-ELEVATION_DEADBAND+1e-8)anchor=smooth[i];
   }
   run=[];
  }
@@ -292,8 +291,7 @@ function assignElevationGain(intervals){
 // Distances are km; all time values are seconds; source samples are not modified.
 function buildActivityStream(raw){
  if(!raw)return null;
- const rows=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[1]));
- if(rows.some((r,i)=>i>0&&r[0]<rows[i-1][0]))rows.sort((a,b)=>a[0]-b[0]);
+ const rows=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[1])).sort((a,b)=>a[0]-b[0]);
  if(rows.length<2)return null;
  const first=rows[0],last=rows.at(-1),recordElapsed=last[0]-first[0],rawDistance=(last[1]-first[1])/1000;
  if(rawDistance<=0||recordElapsed<=0||rawDistance>2000)return null;

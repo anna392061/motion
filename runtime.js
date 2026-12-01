@@ -114,6 +114,7 @@ async function patchActivityBatch(patches){
      try{
       const row=req.result;
       if(!row||Object.keys(op.expect).some(k=>!Object.is(row[k],op.expect[k])))throw activityConflict();
+      if(Object.prototype.hasOwnProperty.call(op.set,'type')&&op.set.type!=='strength'&&(row.linkedManualId||row.linkedWatchId))throw activityConflict();
       const updated={...row,...op.set};
       for(const k of op.remove)delete updated[k];
       store.put(updated);
@@ -137,6 +138,96 @@ async function patchVisibleActivities(patches){
   for(const k of op.remove)delete visible[k];
  }
  return committed;
+}
+// C02-C1b1: relationship operations read current canonical rows and
+// commit only intended changes in the same version-1 transaction.
+const isStrengthLog = a => !!(a && a.type==='strength' && Array.isArray(a.log) && a.log.length);
+const isWatchStrength = a => !!(a && a.type==='strength' && !isStrengthLog(a) && (a.sourceKey?.startsWith('intervals:') || /Intervals\.icu|Apple Health|Apple Watch/i.test(a.source||'')));
+const LINK_GUARD_FIELDS=['id','type','date','start','sourceKey','source','linkedManualId','linkedWatchId'];
+function linkGuard(row){return row?Object.fromEntries(LINK_GUARD_FIELDS.map(k=>[k,row[k]])):null}
+function checkLinkGuard(row,guard){if(!row||!guard||LINK_GUARD_FIELDS.some(k=>!Object.is(row[k],guard[k])))throw activityConflict()}
+async function mutateCanonicalActivities(ids,plan){
+ if(activityStorageStatus!=='ready')throw Error('运动存储尚未就绪或处于只读保护，请重新打开应用检查');
+ try{
+  return await activityTransaction('readwrite',(store,abortWith)=>{
+   const rows=new Map(),result={result:null};
+   function apply(){
+    try{
+     const change=plan(rows),put=change.put||[],remove=change.remove||[];
+     const touched=new Set();
+     for(const row of put){if(!row||!rows.has(row.id)||touched.has(row.id))throw Error('无效的事务修改');touched.add(row.id)}
+     for(const id of remove){if(!rows.has(id)||touched.has(id))throw Error('无效的事务删除');touched.add(id)}
+     for(const row of put)store.put(row);
+     for(const id of remove)store.delete(id);
+     result.result={put,remove};
+    }catch(e){abortWith(e)}
+   }
+   if(ids===null){
+    const req=store.getAll();req.onsuccess=()=>{try{if(!Array.isArray(req.result))throw Error('档案读取失败');for(const row of req.result)rows.set(row.id,row);apply()}catch(e){abortWith(e)}};
+   }else{
+    const unique=[...new Set(ids)];
+    function next(i){
+     if(i>=unique.length){apply();return}
+     const id=unique[i],req=store.get(id);
+     req.onsuccess=()=>{try{if(req.result!==undefined)rows.set(id,req.result);next(i+1)}catch(e){abortWith(e)}};
+    }
+    next(0);
+   }
+   return result;
+  });
+ }catch(e){if(e.name!=='ActivityConflict')failActivityStorage(e);throw e}
+}
+function publishLinkMutation(change){
+ for(const row of change.put){
+  const visible=state.manual.find(x=>x.id===row.id);
+  if(!visible)continue;
+  for(const k of ['linkedManualId','linkedWatchId']){if(Object.prototype.hasOwnProperty.call(row,k))visible[k]=row[k];else delete visible[k]}
+ }
+ if(change.remove.length){const removed=new Set(change.remove);state.manual=state.manual.filter(a=>!removed.has(a.id))}
+}
+async function linkCanonicalStrength(manual,watch){
+ const mg=linkGuard(manual),wg=linkGuard(watch);
+ if(!mg||!wg||mg.id===wg.id)throw activityConflict();
+ const change=await mutateCanonicalActivities([mg.id,wg.id],rows=>{
+  const m=rows.get(mg.id),w=rows.get(wg.id);checkLinkGuard(m,mg);checkLinkGuard(w,wg);
+  if(!isStrengthLog(m)||!isWatchStrength(w)||m.date!==w.date||m.linkedManualId||w.linkedWatchId||m.linkedWatchId&&m.linkedWatchId!==w.id||w.linkedManualId&&w.linkedManualId!==m.id)throw activityConflict();
+  return {put:[{...m,linkedWatchId:w.id},{...w,linkedManualId:m.id}]};
+ });
+ publishLinkMutation(change);return true;
+}
+async function unlinkCanonicalStrength(manual){
+ const mg=linkGuard(manual);
+ if(!mg?.linkedWatchId)return false;
+ const change=await mutateCanonicalActivities([mg.id,mg.linkedWatchId],rows=>{
+  const m=rows.get(mg.id),w=rows.get(mg.linkedWatchId);checkLinkGuard(m,mg);
+  if(!isStrengthLog(m)||m.id===mg.linkedWatchId)throw activityConflict();
+  const first={...m};delete first.linkedWatchId;
+  const put=[first];
+  // Orphaned or non-reciprocal pointer: clear only the intended pointer,
+  // never unlink a different valid pair or recreate a deleted record.
+  if(w?.linkedManualId===m.id){const second={...w};delete second.linkedManualId;put.push(second)}
+  return {put};
+ });
+ publishLinkMutation(change);return true;
+}
+async function deleteCanonicalActivity(snapshot){
+ const guard=linkGuard(snapshot);
+ if(!guard)throw activityConflict();
+ // Deletion is rare. Scan canonical rows in one transaction to find all
+ // incoming references, including references missing from stale UI state.
+ const change=await mutateCanonicalActivities(null,rows=>{
+  const target=rows.get(guard.id);checkLinkGuard(target,guard);
+  const put=[];
+  for(const row of rows.values()){
+   if(row.id===target.id||row.linkedWatchId!==target.id&&row.linkedManualId!==target.id)continue;
+   const updated={...row};
+   if(updated.linkedWatchId===target.id)delete updated.linkedWatchId;
+   if(updated.linkedManualId===target.id)delete updated.linkedManualId;
+   put.push(updated);
+  }
+  return {put,remove:[target.id]};
+ });
+ publishLinkMutation(change);return true;
 }
 async function writeActivityBatch({put=[],remove=[],clear=false}={}){
  if(activityStorageStatus!=='ready')throw Error('运动存储尚未就绪或处于只读保护，请重新打开应用检查');

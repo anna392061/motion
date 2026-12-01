@@ -11,7 +11,7 @@ async function runStorageTests(block,body){
   const db={transaction(name,mode){
    const pending=new Map([...disk].map(([k,v])=>[k,copy(v)]));let aborted=false;const requests=[];
    const tx={error:null,abort(){aborted=true;this.onabort?.()},objectStore(){return {
-    getAll(){return {result:[...pending.values()].map(copy)}},
+    getAll(){const req={};requests.push(()=>{req.result=[...pending.values()].map(copy);req.onsuccess?.()});return req},
     get(id){const req={};requests.push(()=>{req.result=pending.has(id)?copy(pending.get(id)):undefined;req.onsuccess?.()});return req},
     put(x){pending.set(x.id,copy(x))},delete(id){pending.delete(id)},clear(){pending.clear()}
    }}};
@@ -20,7 +20,7 @@ async function runStorageTests(block,body){
    return tx;
   }};
   const state={manual:[]};
-  const api=new Function("openDB","localStorage","console","alert","downloadJSON","state",block+body+"\nreturn {listSavedActivities,readFullActivities,readFullActivity,patchActivityBatch,patchVisibleActivities,storeActivity,removeSavedActivity,clearActivities,writeActivityBatch,activityStorageLabel,legacyRecoveryNotice,exportLegacyActivityRecovery,addActivity};")(
+  const api=new Function("openDB","localStorage","console","alert","downloadJSON","state",block+body+"\nreturn {listSavedActivities,readFullActivities,readFullActivity,patchActivityBatch,patchVisibleActivities,linkCanonicalStrength,unlinkCanonicalStrength,deleteCanonicalActivity,storeActivity,removeSavedActivity,clearActivities,writeActivityBatch,activityStorageLabel,legacyRecoveryNotice,exportLegacyActivityRecovery,addActivity};")(
    async()=>db,{getItem:()=>legacy,setItem(){throw Error("fallback write forbidden")},removeItem(){throw Error("fallback removal forbidden")}},
    {error(){}},()=>alerts++,(data,name)=>{exported={data,name}},state);
   return {api,state,fail:()=>failNext=true,read:()=>[...disk.values()],alerts:()=>alerts,writes:()=>writes,exported:()=>exported};
@@ -79,6 +79,44 @@ async function runStorageTests(block,body){
  test(k.read().every(x=>!("shoeId" in x))&&k.state.manual.every(x=>!("shoeId" in x)),"explicit field removal committed");
  k.fail();test(await rejects(()=>k.api.patchVisibleActivities([{id:"raw",set:{shoeId:"bad"},remove:[],expect:{shoeId:undefined}}]))&&!k.state.manual[0].shoeId&&k.api.activityStorageLabel().includes("只读"),"I/O abort blocks writes and preserves visible state");
  const failBackup=fixture({failRead:true});test(await rejects(()=>failBackup.api.readFullActivities()),"full read failure throws instead of empty backup");
+ // C02-C1b1: current canonical pair and deletion semantics.
+ const manual={id:"m",type:"strength",date:"2026-01-01",log:[{id:"squat",sets:[{weight:30,reps:10}]}],future:{keep:true}};
+ const watch={id:"w",type:"strength",date:"2026-01-01",source:"Apple Watch",hrSeries:[[0,100]],future:{keep:true}};
+ const pair=fixture({initial:[manual,watch]});pair.state.manual=await pair.api.listSavedActivities();
+ const [m,w]=pair.state.manual;
+ await pair.api.storeActivity({...watch,hrSeries:[[0,130]],future:{keep:true,newer:true}});
+ await pair.api.linkCanonicalStrength(m,w);
+ test(pair.read()[0].linkedWatchId==="w"&&pair.read()[1].linkedManualId==="m"&&m.linkedWatchId==="w"&&w.linkedManualId==="m","reciprocal link committed");
+ test(pair.read()[1].hrSeries[0][1]===130&&pair.read()[1].future.newer,"link preserves current raw Watch data");
+ const oldPair=JSON.stringify(pair.read());pair.fail();
+ test(await rejects(()=>pair.api.unlinkCanonicalStrength(m))&&JSON.stringify(pair.read())===oldPair&&m.linkedWatchId==="w","failed unlink leaves both disk and UI unchanged");
+ const stale=fixture({initial:[manual,watch]});stale.state.manual=await stale.api.listSavedActivities();
+ await stale.api.storeActivity({...watch,linkedManualId:"another"});
+ test(await rejects(()=>stale.api.linkCanonicalStrength(...stale.state.manual))&&stale.api.activityStorageLabel()==="IndexedDB"&&!stale.read()[0].linkedWatchId,"changed link guard rejects without blocking");
+ const linked={...manual,linkedWatchId:"w"},linkedWatch={...watch,linkedManualId:"m"};
+ const u=fixture({initial:[linked,linkedWatch]});u.state.manual=await u.api.listSavedActivities();
+ await u.api.storeActivity({...linkedWatch,hrSeries:[[0,150]],unknown:"keep"});
+ await u.api.unlinkCanonicalStrength(u.state.manual[0]);
+ test(u.read().every(x=>!x.linkedManualId&&!x.linkedWatchId)&&u.state.manual.every(x=>!x.linkedManualId&&!x.linkedWatchId),"unlink clears only both pointers");
+ test(u.read()[1].unknown==="keep"&&u.read()[1].hrSeries[0][1]===150,"unlink preserves current details");
+ const orphan=fixture({initial:[linked,{...watch,linkedManualId:"another"}]});orphan.state.manual=await orphan.api.listSavedActivities();
+ await orphan.api.unlinkCanonicalStrength(orphan.state.manual[0]);
+ test(!orphan.read()[0].linkedWatchId&&orphan.read()[1].linkedManualId==="another","unrelated pointer untouched");
+ const missing=fixture({initial:[linked]});missing.state.manual=await missing.api.listSavedActivities();
+ await missing.api.unlinkCanonicalStrength(missing.state.manual[0]);
+ test(missing.read().length===1&&!missing.read()[0].linkedWatchId,"orphan cleanup never recreates partner");
+ const del=fixture({initial:[linked,linkedWatch]});del.state.manual=await del.api.listSavedActivities();
+ await del.api.storeActivity({...linkedWatch,hrSeries:[[0,160]],newField:1});
+ await del.api.storeActivity({id:"hidden",linkedWatchId:"m",future:7});
+ await del.api.deleteCanonicalActivity(del.state.manual[0]);
+ test(del.read().length===2&&!del.read().some(x=>x.id==="m")&&del.state.manual.length===1,"delete canonical target");
+ test(del.read().every(x=>!x.linkedManualId&&!x.linkedWatchId)&&del.read().find(x=>x.id==="w").newField===1&&del.read().find(x=>x.id==="hidden").future===7,"delete clears all incoming pointers without replacing payload");
+ const d2=fixture({initial:[linked,linkedWatch]});d2.state.manual=await d2.api.listSavedActivities();d2.fail();
+ test(await rejects(()=>d2.api.deleteCanonicalActivity(d2.state.manual[0]))&&d2.read().length===2&&d2.read()[1].linkedManualId==="m"&&d2.state.manual.length===2,"delete abort atomic");
+ const d3=fixture({initial:[manual,watch]});d3.state.manual=await d3.api.listSavedActivities();await d3.api.storeActivity(linked);
+ test(await rejects(()=>d3.api.deleteCanonicalActivity(d3.state.manual[0]))&&d3.read().length===2,"stale deletion refuses newly linked target");
+ const d4=fixture({initial:[linked,linkedWatch]});d4.state.manual=await d4.api.listSavedActivities();
+ test(await rejects(()=>d4.api.patchActivityBatch([{id:"m",set:{type:"run"},remove:[],expect:{type:"strength"}}]))&&d4.read()[0].type==="strength","cannot change linked sport without unlink");
  return count;
 }
 runStorageTests(block,body).then(count=>console.log(count+' storage assertions passed')).catch(e=>{console.error(e);process.exitCode=1});

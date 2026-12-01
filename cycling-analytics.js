@@ -1,4 +1,4 @@
-/* MOTION. cycling analytics — v1.4.12-rc.7; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.8; independent of running */
 (function cyclingModule(){
 "use strict";
 const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
@@ -63,6 +63,43 @@ function finish(b,allowNP){
  const npStats=allowNP?normalized(b):null;
  const cadence=b.cadenceKnown/b.seconds>=MIN_COVERAGE&&b.cadenceTime>0?b.cadenceSum/b.cadenceTime:null;
  return {start:b.start,end:b.end,seconds:b.seconds,speed:b.seconds>0?(b.end-b.start)*3600/b.seconds:null,power:avg(b.powerSum,b.powerTime,b.seconds),np:npStats?.value??null,npStats,cadence,hr:avg(b.hrSum,b.hrTime,b.seconds),gain:b.seconds>0&&b.gainTime/b.seconds+1e-8>=ELEVATION_MIN_COVERAGE&&b.end>b.start&&b.gainDistance/(b.end-b.start)+1e-8>=ELEVATION_MIN_COVERAGE?b.gain:null};
+}
+// B04: bounded min/max sampling of observed points, not reconstructed values.
+// Retain first/last and each bucket's extreme observations in chronological order.
+function extremaSeries(points,limit=380){
+ const budget=Math.max(4,Math.min(380,Math.floor(limit)||380));
+ const clean=[];let ordered=true;
+ for(const p of points||[]){
+  if(!Array.isArray(p)||!finite(p[0])||!finite(p[1]))continue;
+  if(clean.length&&p[0]<clean.at(-1)[0])ordered=false;
+  clean.push([p[0],p[1]]);
+ }
+ if(!ordered)clean.sort((a,b)=>a[0]-b[0]);
+ if(clean.length<=budget)return clean;
+ const n=clean.length-2,buckets=Math.floor((budget-2)/2),out=[clean[0]];
+ for(let b=0;b<buckets;b++){
+  const lo=1+Math.floor(b*n/buckets),hi=1+Math.floor((b+1)*n/buckets);
+  if(lo>=hi)continue;
+  let low=lo,high=lo;
+  for(let j=lo+1;j<hi;j++){if(clean[j][1]<clean[low][1])low=j;if(clean[j][1]>clean[high][1])high=j}
+  if(low===high)out.push(clean[low]);else if(low<high)out.push(clean[low],clean[high]);else out.push(clean[high],clean[low]);
+ }
+ out.push(clean.at(-1));return out;
+}
+const CHART_FIELDS={speed:[2,"speedSeries",3.6,0,100],power:[3,"powerSeries",1,0,5000],cadence:[4,"cadenceSeries",1,0,300],heartRate:[5,"hrSeries",1,1,254],elevation:[6,"altitudeSeries",1,-1000,10000]};
+function metricChartSeries(a,key){
+ const def=CHART_FIELDS[key];if(!def)return {points:[],source:"unavailable"};
+ const [index,legacy,scale,min,max]=def,raw=a?.cyclingRaw?.samples;
+ const hasRaw=Array.isArray(raw)&&raw.length>0;
+ const points=hasRaw?raw.filter(r=>Array.isArray(r)&&finite(r[0])&&safe(r[index],min,max)!==null).map(r=>[r[0],r[index]*scale]):(a?.[legacy]||[]).filter(p=>Array.isArray(p)&&finite(p[0])&&safe(p[1],min,max)!==null).map(p=>[p[0],p[1]*scale]);
+ let low=Infinity,high=-Infinity;for(const p of points){low=Math.min(low,p[1]);high=Math.max(high,p[1])}
+ return {points:extremaSeries(points),source:hasRaw?"raw":"legacy",count:points.length,min:points.length?low:null,max:points.length?high:null};
+}
+function metricChart(a,key,title,unit,color){
+ const data=metricChartSeries(a,key);if(data.points.length<2)return "";
+ const digits=key==="speed"?1:0;
+ const caption=(data.source==="raw"?"原始记录范围 ":"历史采样范围 ")+fmt(data.min,digits)+"–"+fmt(data.max,digits)+" "+unit;
+ return graphSVG(data.points,title,unit,color).replace(/<p class="chart-caption">[^<]*<\/p>/,'<p class="chart-caption">'+caption+"</p>");
 }
 // Calculate elevation once across continuous observed movement runs.
 function assignElevationGain(intervals){
@@ -171,8 +208,7 @@ function buildActivityStream(raw){
  // Raw speed chart keeps its original elapsed-time axis and observed zero speeds.
  // Bound the derived chart to the same sampling density as the existing UI.
  const speedSamples=(raw.samples||[]).filter(r=>finite(r[0])&&finite(r[2])).map(r=>[r[0],r[2]]);
- const stride=Math.max(1,Math.ceil(speedSamples.length/380));
- const rawSpeed=speedSamples.filter((_,i)=>i%stride===0||i===speedSamples.length-1);
+ const rawSpeed=extremaSeries(speedSamples);
  return {schemaVersion:1,intervals,total,recordElapsed,activeTime,pausedTime,stationaryTime,unknownTime,excludedDistance,reliableTimer,distanceMismatch,edgeElapsed,unobserved,sampleFallback,deviceTimer:finite(raw.timer)?raw.timer:null,timerConflict,elapsedConflict,deviceElapsed:finite(raw.elapsed)?raw.elapsed:null,rawSpeed};
 }
 // Only the activity currently being viewed is cached in memory. Raw objects are
@@ -443,7 +479,7 @@ async function enrich(id=state.activityID,automatic=false){
  finally{if(refreshState.get(id)==="busy")refreshState.delete(id);if(state.overlay!=="activity"||state.activityID!==id)clearActivityStream()}
 }
 function rawChart(...args){return graphSVG(...args).replace(/平均 [^·]* · /,"原始采样 · ")}
-const api={rawChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
+const api={rawChart,extremaSeries,metricChartSeries,metricChart,buildActivityStream,analyzeStream,clearActivityStream,speedChartSeries,DISTANCES,eventAction,timerEvents,fromDecoded,archiveFit,analyze,legacy,results,summaryFields,summarySourceNote,summaryCalories,gradeSeries,gradeChart,renderSplits,select,view,enrich,needsRefresh,timeLabel};
 if(typeof window!=="undefined"){window.MOTIONCycling=api;if(typeof openActivity==="function"){const previous=openActivity;openActivity=function(id){clearActivityStream();selectedKm=5;mode="basic";const result=previous(id);const a=state.manual.find(x=>x.id===id);if(needsRefresh(a))void enrich(id,true);return result}}}
 return api;
 })();

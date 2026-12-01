@@ -246,5 +246,27 @@ const count=(function runTests(api){
  test(api.analyze(insufficient,5).overall.np===null,"short interrupted interval cannot fabricate a window");
  const shortGap=tiny(300);shortGap.samples[150][3]=null;
  test(api.analyze(shortGap,5).overall.np===null,"high time coverage but insufficient valid windows");
+ // B02: elevation runs, deadband, coverage and split conservation.
+ {
+ const elev=(n,fn)=>({samples:Array.from({length:n+1},(_,i)=>[i,i*10,10,100,80,120,fn(i)]),timer:n,events:[{t:0,action:"start"},{t:n,action:"stop"}]});
+ const flat=api.analyze(elev(120,i=>20+(i%2?.2:0)),5);
+ test(flat.overall.gain===0,"flat sub-deadband noise suppressed");
+ const hills=api.analyze(elev(1000,i=>20+(i<=500?i:1000-i)*.02),5);
+ test(hills.overall.gain>=9&&hills.overall.gain<=10.01,"sustained modest ascent detected");
+ test(near(hills.overall.gain,hills.rows.reduce((s,r)=>s+r.gain,0)),"gain conservation at split boundary");
+ const spike=api.analyze(elev(120,i=>20+(i===60?50:0)),5);
+ test(spike.overall.gain===0,"single altitude spike removed by median");
+ const pauseAlt={...pause,samples:pause.samples.map(x=>[...x.slice(0,6),x[0]<700?20:40])};
+ test(api.analyze(pauseAlt,5).overall.gain===0,"pause altitude shift excluded");
+ const missingAlt=api.analyze(elev(120,i=>i>=30&&i<70?null:20),5);
+ test(missingAlt.overall.gain===null&&missingAlt.overall.quality.gain.status==="partial","insufficient elevation coverage suppressed");
+ test(api.analyze(elev(120,()=>null),5).overall.gain===null,"absent elevation not zero");
+ const gapAlt=api.analyze(elev(1000,i=>i===300?null:i<300?20:40),5);
+ test(gapAlt.overall.gain===0&&gapAlt.overall.quality.gain.status==="partial","isolated missing altitude cannot bridge altitude jump");
+ const elevTail=api.analyze(elev(1234,i=>20+i*.015),5);
+ test(near(elevTail.overall.gain,elevTail.rows.reduce((s,r)=>s+r.gain,0)),"tail split gain conservation");
+ test(api.summaryFields({type:"cycle",cyclingRaw:elev(120,i=>20+i*.1),gain:113}).some(x=>x[0]==="累计爬升"&&x[1]==="113 m"),"device session ascent unchanged");
+ test(api.renderSplits({type:"cycle",cyclingRaw:elev(120,i=>20+i*.1)},"training").includes("与设备总爬升口径不同"),"split estimate provenance visible");
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

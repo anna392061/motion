@@ -1,7 +1,7 @@
-/* MOTION. cycling analytics — v1.4.12-rc.5; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.6; independent of running */
 (function cyclingModule(){
 "use strict";
-const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90;
+const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600, NP_MIN_TIME_COVERAGE=.95, NP_MIN_WINDOW_COVERAGE=.90, ELEVATION_DEADBAND=.5, ELEVATION_MIN_COVERAGE=.95;
 const finite=n=>typeof n==="number"&&Number.isFinite(n);
 const safe=(n,min=0,max=Infinity)=>finite(n)&&n>=min&&n<=max?n:null;
 const avg=(sum,secs,total)=>total>0&&secs/total>=MIN_COVERAGE?sum/secs:null;
@@ -23,16 +23,16 @@ function fromDecoded(decoded){
  return {version:2,samples,route:route||[],events:events||[],timer:safe(session.totalTimerTime),elapsed:safe(session.totalElapsedTime),distance:safe(session.totalDistance),np:safe(session.normalizedPower,0,5000),cadence:safe(session.avgCadence,0,300),power:safe(session.avgPower,0,5000)};
 }
 function newBucket(start,end){
- return {start,end,seconds:0,recordedElapsed:0,recordedTimer:0,recordedPaused:0,recordedStationary:0,timeAllocationEstimated:false,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainCount:0,pieces:[],badPower:false};
+ return {start,end,seconds:0,recordedElapsed:0,recordedTimer:0,recordedPaused:0,recordedStationary:0,timeAllocationEstimated:false,powerSum:0,powerTime:0,cadenceSum:0,cadenceTime:0,hrSum:0,hrTime:0,gain:0,gainTime:0,gainDistance:0,pieces:[],badPower:false};
 }
-function addPiece(b,dt,p,c,h,g,breakBefore,valid,npValid){
+function addPiece(b,dt,p,c,h,g,breakBefore,valid,npValid,dist){
  if(dt<=0)return;
  b.seconds+=dt;
  if(valid&&finite(p)){b.powerSum+=p*dt;b.powerTime+=dt}
  if(valid&&finite(c)&&c>0){b.cadenceSum+=c*dt;b.cadenceTime+=dt}
  if(valid&&finite(c)){b.cadenceKnown=(b.cadenceKnown||0)+dt}
  if(valid&&finite(h)&&h>0){b.hrSum+=h*dt;b.hrTime+=dt}
- if(finite(g)){b.gain+=g;b.gainCount++}
+ if(finite(g)){b.gain+=g;b.gainTime+=dt;b.gainDistance+=dist}
  if(!valid||!finite(p))b.badPower=true;
  b.pieces.push({dt,p:npValid&&valid&&finite(p)?p:null,breakBefore});
 }
@@ -62,7 +62,29 @@ function normalized(b){
 function finish(b,allowNP){
  const npStats=allowNP?normalized(b):null;
  const cadence=b.cadenceKnown/b.seconds>=MIN_COVERAGE&&b.cadenceTime>0?b.cadenceSum/b.cadenceTime:null;
- return {start:b.start,end:b.end,seconds:b.seconds,speed:b.seconds>0?(b.end-b.start)*3600/b.seconds:null,power:avg(b.powerSum,b.powerTime,b.seconds),np:npStats?.value??null,npStats,cadence,hr:avg(b.hrSum,b.hrTime,b.seconds),gain:b.gainCount?b.gain:null};
+ return {start:b.start,end:b.end,seconds:b.seconds,speed:b.seconds>0?(b.end-b.start)*3600/b.seconds:null,power:avg(b.powerSum,b.powerTime,b.seconds),np:npStats?.value??null,npStats,cadence,hr:avg(b.hrSum,b.hrTime,b.seconds),gain:b.seconds>0&&b.gainTime/b.seconds+1e-8>=ELEVATION_MIN_COVERAGE&&b.end>b.start&&b.gainDistance/(b.end-b.start)+1e-8>=ELEVATION_MIN_COVERAGE?b.gain:null};
+}
+// Calculate elevation once across continuous observed movement runs.
+function assignElevationGain(intervals){
+ let run=[];
+ function flush(){
+  if(!run.length)return;
+  const elevations=[run[0].alt0,...run.map(q=>q.alt1)];
+  const smooth=elevations.map((_,i)=>{const s=elevations.slice(Math.max(0,i-2),i+3).sort((a,b)=>a-b);return s[Math.floor(s.length/2)]});
+  let anchor=smooth[0];
+  for(let i=1;i<smooth.length;i++){
+   const q=run[i-1],diff=smooth[i]-anchor;q.gain=0;
+   if(diff>=ELEVATION_DEADBAND-1e-8){q.gain=diff;anchor=smooth[i]}
+   else if(diff<=-ELEVATION_DEADBAND+1e-8)anchor=smooth[i];
+  }
+  run=[];
+ }
+ for(const q of intervals){
+  if(!q.elevationValid){flush();continue}
+  if(q.breakBefore)flush();
+  run.push(q);
+ }
+ flush();
 }
 // Build a transient, device-independent analysis stream once per activity.
 // Distances are km; all time values are seconds; source samples are not modified.
@@ -75,8 +97,7 @@ function buildActivityStream(raw){
  const events=(raw.events||[]).filter(e=>finite(e.t)&&["start","stop"].includes(e.action)).sort((a,b)=>a.t-b.t);
  let active=true,eidx=0,activeTime=0,pausedTime=0,stationaryTime=0,unknownTime=0,excludedDistance=0,negativeDistance=false,moveDistance=0;
  const intervals=[];
- const alt=rows.map((r,i)=>{const a=rows.slice(Math.max(0,i-2),i+3).map(x=>x[6]).filter(finite).sort((x,y)=>x-y);return finite(r[6])&&a.length?a[Math.floor(a.length/2)]:null});
- let anchor=alt[0],breakBefore=true;
+ let breakBefore=true;
  while(eidx<events.length&&events[eidx].t<=first[0])active=events[eidx++].action==="start";
  for(let i=1;i<rows.length;i++){
   const a=rows[i-1],b=rows[i],dt=b[0]-a[0],dm=b[1]-a[1];
@@ -89,7 +110,7 @@ function buildActivityStream(raw){
   }
   if(active)live+=b[0]-cursor;
   const paused=Math.max(0,dt-live);activeTime+=live;pausedTime+=paused;
-  if(live<=1e-8){excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"paused",moving:0,live:0,paused,stationary:0,uncertainty:0});breakBefore=true;anchor=null;continue}
+  if(live<=1e-8){excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"paused",moving:0,live:0,paused,stationary:0,uncertainty:0});breakBefore=true;continue}
   const speeds=[a[2],b[2]].filter(v=>finite(v)&&v>=0&&v<=45);
   const bothMoving=speeds.length===2&&speeds.every(v=>v>.5);
   const stoppedEvidence=!bothMoving&&(!speeds.length||speeds.some(v=>v<=.5));
@@ -99,7 +120,7 @@ function buildActivityStream(raw){
   // never promote distance drift alone to movement.
   const slowPedalling=paused<=1e-7&&dt<=MAX_GAP&&meters>.01&&speeds.length===2&&speeds.every(v=>v>.05&&v<=.5)&&[a[4],b[4]].every(c=>finite(c)&&c>0&&c<=300)&&meters/live>=Math.min(...speeds)*.5&&meters/live<=Math.max(...speeds)*2;
   const stationary=meters<=.01&&!bothMoving||meters/live<=.2&&stoppedEvidence&&!slowPedalling;
-  if(stationary){stationaryTime+=live;excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"stationary",moving:0,live,paused,stationary:live,uncertainty:0});breakBefore=true;anchor=null;continue}
+  if(stationary){stationaryTime+=live;excludedDistance+=meters;intervals.push({t0:a[0],t1:b[0],start:moveDistance,end:moveDistance,rawMeters:meters,state:"stationary",moving:0,live,paused,stationary:live,uncertainty:0});breakBefore=true;continue}
   const implied=meters/live;
   let moving=live,estimated=slowPedalling,unknown=false;
   if(meters<=.01){
@@ -122,20 +143,17 @@ function buildActivityStream(raw){
   // not a confirmed stop. Keep it in the uncertainty budget.
   const unresolved=unknown?live:Math.max(0,live-moving);
   if(!unknown&&unresolved>0)unknownTime+=unresolved;
-  let gain=null;
-  if(!unknown&&paused<=1e-7&&dt<=MAX_GAP&&finite(alt[i])&&finite(anchor)){
-   const diff=alt[i]-anchor;gain=0;if(diff>=3){gain=diff;anchor=alt[i]}else if(diff<=-3)anchor=alt[i];
-  }
-  if(!finite(anchor)||unknown||paused>1e-7||dt>MAX_GAP)anchor=alt[i];
+  const elevationValid=!unknown&&paused<=1e-7&&dt<=MAX_GAP&&safe(a[6],-1000,10000)!==null&&safe(b[6],-1000,10000)!==null;
   const start=moveDistance;moveDistance+=meters/1000;
   // Bounded previous-value reconstruction for short irregular FIT intervals; never bridge a pause or missing endpoint power.
   const powerEndpoints=safe(a[3],0,5000)!==null&&safe(b[3],0,5000)!==null;
   const npInterpolated=dt>1&&dt<=NP_MAX_GAP;
   const npSparse=unknown||paused>1e-7||dt>NP_MAX_GAP||!powerEndpoints||dt>2&&!(bothMoving||slowPedalling);
-  intervals.push({t0:a[0],t1:b[0],start,end:moveDistance,rawMeters:meters,state:unknown?"uncertain":paused>1e-7||unresolved>0?"mixed":estimated?"estimated":"moving",moving,live,paused,stationary:0,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse,npInterpolated,breakBefore:breakBefore||paused>1e-7||unknown});
+  intervals.push({t0:a[0],t1:b[0],start,end:moveDistance,rawMeters:meters,state:unknown?"uncertain":paused>1e-7||unresolved>0?"mixed":estimated?"estimated":"moving",moving,live,paused,stationary:0,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain:null,alt0:a[6],alt1:b[6],elevationValid,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse,npInterpolated,breakBefore:breakBefore||paused>1e-7||unknown});
   breakBefore=unknown||paused>1e-7;
  }
  if(negativeDistance||moveDistance<=0)return null;
+ assignElevationGain(intervals);
  const total=moveDistance;
  const timerKnown=events.length>0||finite(raw.timer)&&Math.abs(raw.timer-recordElapsed)<=2;
  const timerMismatch=finite(raw.timer)&&Math.abs(activeTime-raw.timer)>Math.max(3,raw.timer*.01);
@@ -227,7 +245,7 @@ function analyzeStream(stream,km){
     target.estimated=target.estimated||q.estimated;
     target.npSparse=target.npSparse||q.npSparse;
     target.npInterpolated=target.npInterpolated||q.npInterpolated;
-    addPiece(target,q.moving*ratio,q.p,q.c,q.h,finite(q.gain)?q.gain*ratio:null,q.breakBefore&&j===1||target.pieces.length===0,q.valid,!q.npSparse);
+    addPiece(target,q.moving*ratio,q.p,q.c,q.h,finite(q.gain)?q.gain*ratio:null,q.breakBefore&&j===1||target.pieces.length===0,q.valid,!q.npSparse,span*ratio);
    }
   }
  }
@@ -254,7 +272,7 @@ function analyzeStream(stream,km){
  const timerConserved=reliableTimer?Math.abs(sum("recordedTimer")-activeTime)<.01:null;
  const partitionConserved=reliableTimer?out.every(r=>Math.abs(r.recordedElapsed-r.recordedTimer-r.paused)<.01):null;
  const checks={elapsedConserved,timerConserved,partitionConserved,distance:Math.abs(out.reduce((s,r)=>s+r.end-r.start,0)-total)<1e-6,time:Math.abs(sum("active")+pausedTime+stationaryTime-recordElapsed)<.01,timer:reliableTimer,distanceMatchesSession:!distanceMismatch,unobservedSeconds:unobserved,unknownSeconds:unknownTime,excludedDistanceMeters:excludedDistance};
- if(!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false){for(const r of [...out,result]){r.moving=r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=null;r.complete=false}}
+ if(!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false){for(const r of [...out,result]){r.moving=r.seconds=r.speed=r.power=r.np=r.cadence=r.hr=r.gain=null;r.complete=false}}
  // Attach per-metric evidence after conservation checks, without changing
  // moving calculations or replacing sensor absence with numeric zero.
  const invalidPartition=!checks.time||!checks.distance||!elapsedConserved||timerConserved===false||partitionConserved===false;
@@ -270,11 +288,11 @@ function analyzeStream(stream,km){
   const timerQuality=invalidPartition||timerConflict?quality("conflicting",invalidPartition?"partition_conservation_failed":"timer_metadata_mismatch"):!finite(r.timer)?quality("unavailable","timer_evidence_insufficient"):!reliableTimer?quality("partial","timer_summary_without_event_reconciliation"):b.timeAllocationEstimated?quality("estimated","distance_boundary_interpolated"):isOverall&&unobserved>0?quality("partial","unobserved_activity_edges"):quality("verified","timer_evidence");
   const cover=(seconds)=>b.seconds>0?Math.max(0,Math.min(1,(seconds||0)/b.seconds)):0;
   const computed=finite(r.moving),estimated=isApproximate(movingQuality);
-  const coverage={power:cover(b.powerTime),cadence:cover(b.cadenceKnown),heartRate:cover(b.hrTime)};
+  const coverage={power:cover(b.powerTime),cadence:cover(b.cadenceKnown),heartRate:cover(b.hrTime),elevation:cover(b.gainTime),elevationDistance:b.end>b.start?Math.min(1,b.gainDistance/(b.end-b.start)):0};
   const sensorQuality=(value,c,why)=>movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):metricQuality(value,c,computed,estimated,why);
   const npPartial=!!r.npStats&&(r.npStats.timeCoverage<1-1e-8||r.npStats.windowCoverage<1-1e-8);
   const npQuality=movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):!computed?quality("unavailable","moving_metrics_unavailable"):finite(r.np)?quality(npPartial?"partial":estimated||b.npInterpolated?"estimated":"verified",...(npPartial?["np_valid_windows_only"]:[]),...(estimated?["estimated_moving_time"]:[]),...(b.npInterpolated?["bounded_power_reconstruction"]:["recorded_power_samples"]),...(b.seconds<NP_SHORT?["np_short_duration"]:[])) :!reliableTimer?quality("unavailable","timer_evidence_insufficient"):b.seconds<NP_WINDOW-1e-8?quality("unavailable","np_duration_under_30s"):r.npStats&&(r.npStats.timeCoverage+1e-8<NP_MIN_TIME_COVERAGE||r.npStats.potentialWindows>0&&r.npStats.windowCoverage+1e-8<NP_MIN_WINDOW_COVERAGE)?quality(r.npStats.validSeconds>0?"partial":"unavailable","np_power_sampling_insufficient"):quality("unavailable","np_continuous_window_insufficient");
-  r.quality={movingTime:movingQuality,movingSpeed:movingQuality,elapsedTime:elapsedQuality,timerTime:timerQuality,power:sensorQuality(r.power,coverage.power,"power_coverage_insufficient"),np:npQuality,cadence:sensorQuality(r.cadence,coverage.cadence,"cadence_coverage_insufficient"),heartRate:sensorQuality(r.hr,coverage.heartRate,"heart_rate_coverage_insufficient"),gain:movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):finite(r.gain)?quality("estimated","smoothed_elevation"):quality("unavailable","elevation_evidence_insufficient")};
+  r.quality={movingTime:movingQuality,movingSpeed:movingQuality,elapsedTime:elapsedQuality,timerTime:timerQuality,power:sensorQuality(r.power,coverage.power,"power_coverage_insufficient"),np:npQuality,cadence:sensorQuality(r.cadence,coverage.cadence,"cadence_coverage_insufficient"),heartRate:sensorQuality(r.hr,coverage.heartRate,"heart_rate_coverage_insufficient"),gain:movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):finite(r.gain)?quality(coverage.elevation<1-1e-8||coverage.elevationDistance<1-1e-8?"partial":"estimated","smoothed_elevation","elevation_deadband_0_5m"):quality(b.gainTime>0?"partial":"unavailable","elevation_evidence_insufficient")};
   r.coverage=coverage;
  }
  out.forEach((r,i)=>annotate(r,buckets[i],false));annotate(result,overall,true);
@@ -308,6 +326,11 @@ function qualityNote(data){
  const labels={estimated:"含估算值",partial:"部分分段数据不足",unavailable:"移动时间依据不足",conflicting:"数据冲突，相关计算已停用"};
  return labels[status]?" 数据质量："+labels[status]+"。":"";
 }
+function elevationNote(data){
+ if(data?.source!=="FIT")return "";
+ const complete=data.rows.every(r=>finite(r.gain));
+ return complete?" 分段爬升合计 "+fmt(data.rows.reduce((s,r)=>s+r.gain,0))+" m；与设备总爬升口径不同。":" 部分路段海拔覆盖不足，不显示爬升。";
+}
 function npNote(data){
  if(data?.source!=="FIT")return "";
  const labels={np_duration_under_30s:"移动时间不足30秒",np_power_sampling_insufficient:"功率采样不足或不连续",np_continuous_window_insufficient:"连续功率窗口不足",timer_evidence_insufficient:"计时依据不足",moving_metrics_unavailable:"移动数据不足",partition_conservation_failed:"分段数据冲突",session_distance_mismatch:"距离数据冲突",timer_metadata_mismatch:"计时数据冲突"};
@@ -325,7 +348,7 @@ function renderSplits(a,viewMode=mode){
  if(!data?.rows.length)return header+`<div class="card p18"><p class="helper">尚无可用分段数据。</p>${refresh}</div></section>`;
  const training=viewMode==="training",heads=training?["路段 km","均功率 W","NP W","踏频 rpm","心率 bpm","爬升 m"]:(data.source==="FIT"?["路段 km","移动时间","均速 km/h"]:["路段 km","历史用时","历史均速 km/h"]);
  const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[r.power,r.np,r.cadence,r.hr,r.gain].map(value=>fmt(value)):[timeLabel(r.seconds),fmt(r.speed,1)])]);
- return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 按有效连续30秒窗口计算。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}${training?npNote(data):""}</p>${refresh}</div></section>`;
+ return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 按有效连续30秒窗口计算。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}${training?npNote(data)+elevationNote(data):""}</p>${refresh}</div></section>`;
 }
 function gradeSeries(raw){
  const points=[];

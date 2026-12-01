@@ -1,5 +1,5 @@
 # MOTION. Metrics Specification V1.0 — working baseline
-Status: Personal RC5 B01 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
+Status: Personal RC6 B02 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
 
 ## Metric contracts
 | Metric | Source and policy |
@@ -11,7 +11,7 @@ Status: Personal RC5 B01 candidate; synthetic regression and independent real FI
 | Average power | Time-weighted moving power; recorded zero included, missing is not zero; 95% coverage gate. Device average remains separate if needed. |
 | Cadence | Time-weighted positive cadence, known cadence coverage gate; not Garmin settings equivalence. |
 | HR | Time-weighted moving valid positive HR with 95% coverage gate. |
-| Elevation | Device activity ascent; split gain estimated from smoothed elevation, not necessarily conserved against device total. |
+| Elevation | Device activity ascent; split gain estimated independently from run-local median smoothing and a provisional 0.5 m deadband; no forced reconciliation to device total. |
 | Session NP | Prefer validated FIT session NP (0–5000 W); otherwise calculated moving NP with explicit source label. |
 | Split NP | Independent 30-second rolling mean, fourth-power mean, fourth root. Reset windows at stops and pauses; minimum one complete window. Under 10 minutes: advisory only; TrainingPeaks cautions about short NP, especially under 10–20 min. |
 
@@ -35,3 +35,8 @@ Real benchmark pending: compare same original FIT against Garmin session NP, Str
 - https://www.trainingpeaks.com/coach-blog/normalized-power-how-coaches-use/
 - https://help.trainingpeaks.com/hc/en-us/articles/204071804-Normalized-Power
 - https://help.trainingpeaks.com/hc/en-us/articles/218243287-Why-is-my-normalized-power-lower-than-my-average-power
+
+## B02 elevation policy
+- Process only continuous moving intervals with two valid elevation endpoints, no mixed pause/unknown state, and timestamp gap <=10 s. Median of up to five samples, isolated per valid run. Reset anchor at pauses, gaps and missing elevation. Emit positive anchor crossings >=0.5 m, reset on negative crossings <=-0.5 m. Small residuals are not fabricated. Allocate an emitted rise to its crossing interval and proportionally if that interval crosses a split; all split resolutions share the same stream.
+- Require >=95% elevation-valid moving time and distance per bucket; missing evidence is not zero. Partial coverage is labelled in metadata; complete coverage remains an estimate. Device ascent remains unchanged. This is not Garmin's algorithm.
+- Local independent FIT analysis: 4,604 records with enhanced altitude; 0.4/0.5/0.8/1/3 m candidates produce 121/109/97.8/89/36 m; device 113 m. One mostly flat ride only, no broad calibration. No raw personal data committed. Test flat jitter, sustained slope, isolated spike, pause offset, missing coverage, split conservation.

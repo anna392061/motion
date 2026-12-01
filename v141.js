@@ -6,8 +6,6 @@
  */
 
 const LINK_FIELDS = ['minutes','hr','cal','hrSeries','altitudeSeries','speedSeries','paceSeries','powerSeries','cadenceSeries','gain'];
-const isStrengthLog = a => !!(a && a.type==='strength' && Array.isArray(a.log) && a.log.length);
-const isWatchStrength = a => !!(a && a.type==='strength' && !isStrengthLog(a) && (a.sourceKey?.startsWith('intervals:') || /Intervals\.icu|Apple Health|Apple Watch/i.test(a.source||'')));
 const rawById = id => state.manual.find(a=>a.id===id);
 const safeMinutes = a => Number.isFinite(Number(a?.minutes)) && Number(a.minutes)>0 ? Number(a.minutes) : null;
 
@@ -34,13 +32,13 @@ function displayMergedActivities(rawList){
   const merged=rawList.filter(a=>{
     if(a.linkedManualId && valid.has(a.linkedManualId)){
       const parent=rawList.find(x=>x.id===a.linkedManualId);
-      if(parent?.linkedWatchId===a.id){usedWatch.add(a.id);return false}
+      if(parent?.linkedWatchId===a.id&&isStrengthLog(parent)&&isWatchStrength(a)&&parent.date===a.date){usedWatch.add(a.id);return false}
     }
     return true;
   }).map(a=>{
     if(isStrengthLog(a) && a.linkedWatchId){
       const watch=rawList.find(w=>w.id===a.linkedWatchId);
-      if(watch && isWatchStrength(watch) && watch.linkedManualId===a.id)return makeCompositeStrength(a,watch);
+      if(watch && isWatchStrength(watch) && watch.linkedManualId===a.id&&watch.date===a.date)return makeCompositeStrength(a,watch);
     }
     return a;
   });
@@ -64,39 +62,15 @@ function sameDateWatchCandidates(manual){
     .sort((a,b)=>Math.abs(getStart(a)-getStart(manual))-Math.abs(getStart(b)-getStart(manual)));
 }
 
-// One IndexedDB readwrite transaction ensures the two pointers are committed
-// together. In-memory state changes only after the write has completed.
-async function persistActivityPair(first,second){
-  await writeActivityBatch({put:[first,second]});
-  for(const updated of [first,second]){
-    const old=rawById(updated.id);
-    if(!old)continue;
-    // Object.assign cannot clear a removed link pointer.
-    for(const key of ['linkedWatchId','linkedManualId']){if(!(key in updated))delete old[key]}
-    Object.assign(old,updated);
-  }
-}
+// Relationship writes use canonical rows rather than stale full snapshots.
 async function linkStrengthRecords(manualId,watchId){
   const manual=rawById(manualId),watch=rawById(watchId);
   if(!isStrengthLog(manual)||!isWatchStrength(watch))throw Error('仅支持将动作日志与 Apple Watch 力量记录关联');
   if(manual.date!==watch.date)throw Error('两条记录的日期不同，暂不允许关联');
-  if(manual.linkedWatchId && manual.linkedWatchId!==watchId)throw Error('这份训练日志已关联另一条 Apple Watch 记录，请先解除关联');
-  if(watch.linkedManualId && watch.linkedManualId!==manualId)throw Error('这条 Apple Watch 记录已关联另一份训练日志');
-  await persistActivityPair({...manual,linkedWatchId:watchId},{...watch,linkedManualId:manualId});
-  return true;
+  return linkCanonicalStrength(manual,watch);
 }
 async function unlinkStrengthRecords(manualId){
-  const manual=rawById(manualId);
-  if(!manual?.linkedWatchId)return false;
-  const watch=rawById(manual.linkedWatchId);
-  if(watch){
-    const newManual={...manual},newWatch={...watch};
-    delete newManual.linkedWatchId;delete newWatch.linkedManualId;
-    await persistActivityPair(newManual,newWatch);
-  }else{
-    const patch={...manual};delete patch.linkedWatchId;await storeActivity(patch);delete manual.linkedWatchId;
-  }
-  return true;
+  return unlinkCanonicalStrength(rawById(manualId));
 }
 async function chooseLinkFromActivity(){
   const record=rawById(state.activityID);
@@ -160,20 +134,18 @@ updateActivitySport=async function(){
   if(raw?.type==='strength' && field?.value!=='strength' && (raw.linkedWatchId||raw.linkedManualId)){
     if(!confirm('修改运动类型需要先解除力量训练关联。继续吗？'))return;
     const manual=isStrengthLog(raw)?raw:rawById(raw.linkedManualId);
-    if(manual)await unlinkStrengthRecords(manual.id);
+    if(!manual){toast('关联记录不完整，请先检查原始记录。');return}
+    try{await unlinkStrengthRecords(manual.id)}catch(e){toast(e.message);return}
+    if(state.activityID!==raw.id||state.overlay!=='activity')return;
   }
   return updateActivitySportBefore141();
 };
 deleteSelectedActivity=async function(){
   const raw=rawById(state.activityID);if(!raw)return;
   if(!confirm('删除「'+raw.title+'」这条原始运动？'+((raw.linkedWatchId||raw.linkedManualId)?'关联将自动解除，另一条原始记录仍保留。':'')))return;
-  const manual=isStrengthLog(raw)?raw:rawById(raw.linkedManualId);
-  const updates=[];
-  const partner=rawById(raw.linkedWatchId||raw.linkedManualId);
-  if(partner){const patch={...partner};if(patch.linkedWatchId===raw.id)delete patch.linkedWatchId;if(patch.linkedManualId===raw.id)delete patch.linkedManualId;updates.push(patch)}
-  await writeActivityBatch({put:updates,remove:[raw.id]});
-  for(const patch of updates){const old=rawById(patch.id);if(old){for(const key of ['linkedWatchId','linkedManualId'])if(!(key in patch))delete old[key];Object.assign(old,patch)}}
-  state.manual=state.manual.filter(a=>a.id!==raw.id);closeOverlay();toast('已删除记录，另一条记录未受影响');
+  try{await deleteCanonicalActivity(raw)}catch(e){toast(e.message);return}
+  if(state.overlay==='activity'&&state.activityID===raw.id)closeOverlay();else render();
+  toast('已删除记录，其他原始记录仍保留');
 };
 
 // At import selection, matching manual workouts are *suggestions only*.
@@ -267,7 +239,7 @@ exportData=async function(){
     if(!confirm('存储异常：当前页面可能不完整或包含未保存的修改。是否导出仅供恢复的副本？'))return;
     activities=state.manual;
   }
-  downloadJSON({format:'motion-backup-v1',recoveryOnly,appVersion:'1.4.12-rc.15',exportedAt:new Date().toISOString(),activities,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
+  downloadJSON({format:'motion-backup-v1',recoveryOnly,appVersion:'1.4.12-rc.16',exportedAt:new Date().toISOString(),activities,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
     (recoveryOnly?'MOTION-recovery-':'MOTION-backup-')+dateKey(new Date())+'.json');
   toast(recoveryOnly?'仅供恢复的副本已生成（可能不完整）':'完整备份已生成（包含力量训练关联）');
 };
@@ -323,5 +295,5 @@ importBackup=async function(){
 
 const settingsOverlayBefore141=settingsOverlay;
 settingsOverlay=function(){
-  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC15')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`+(window.MOTIONDiagnostics?.panel()||'');
+  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC16')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`+(window.MOTIONDiagnostics?.panel()||'');
 };

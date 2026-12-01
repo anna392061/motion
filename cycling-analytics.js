@@ -1,7 +1,7 @@
-/* MOTION. cycling analytics — v1.4.12-rc.2; independent of running */
+/* MOTION. cycling analytics — v1.4.12-rc.3; independent of running */
 (function cyclingModule(){
 "use strict";
-const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95;
+const DISTANCES=[5,10,20,30], MAX_GAP=10, MIN_COVERAGE=.95, NP_WINDOW=30, NP_MAX_GAP=5, NP_SHORT=600;
 const finite=n=>typeof n==="number"&&Number.isFinite(n);
 const safe=(n,min=0,max=Infinity)=>finite(n)&&n>=min&&n<=max?n:null;
 const avg=(sum,secs,total)=>total>0&&secs/total>=MIN_COVERAGE?sum/secs:null;
@@ -37,17 +37,17 @@ function addPiece(b,dt,p,c,h,g,breakBefore,valid){
  b.pieces.push({dt,p:valid?p:null,breakBefore});
 }
 function normalized(b){
- if(b.seconds<600||b.badPower||b.powerTime/b.seconds<.99)return null;
+ if(b.seconds<NP_WINDOW-1e-8||b.badPower||b.powerTime/b.seconds<.99)return null;
  let ring=[],sum=0,total=0,count=0,remain=1,acc=0;
  for(const q of b.pieces){
   if(q.breakBefore){ring=[];sum=0;remain=1;acc=0}
   if(!finite(q.p))return null;
   let left=q.dt;
   while(left>1e-8){const take=Math.min(left,remain);acc+=q.p*take;remain-=take;left-=take;
-   if(remain<1e-8){ring.push(acc);sum+=acc;if(ring.length>30)sum-=ring.shift();if(ring.length===30){total+=(sum/30)**4;count++}remain=1;acc=0}
+   if(remain<1e-8){ring.push(acc);sum+=acc;if(ring.length>NP_WINDOW)sum-=ring.shift();if(ring.length===NP_WINDOW){total+=(sum/NP_WINDOW)**4;count++}remain=1;acc=0}
   }
  }
- return count>=30?Math.pow(total/count,.25):null;
+ return count>0?Math.pow(total/count,.25):null;
 }
 function finish(b,allowNP){
  const cadence=b.cadenceKnown/b.seconds>=MIN_COVERAGE&&b.cadenceTime>0?b.cadenceSum/b.cadenceTime:null;
@@ -117,7 +117,11 @@ function buildActivityStream(raw){
   }
   if(!finite(anchor)||unknown||paused>1e-7||dt>MAX_GAP)anchor=alt[i];
   const start=moveDistance;moveDistance+=meters/1000;
-  intervals.push({t0:a[0],t1:b[0],start,end:moveDistance,rawMeters:meters,state:unknown?"uncertain":paused>1e-7||unresolved>0?"mixed":estimated?"estimated":"moving",moving,live,paused,stationary:0,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse:unknown||paused>1e-7||dt>2,breakBefore:breakBefore||paused>1e-7||unknown});
+  // Bounded previous-value reconstruction for short irregular FIT intervals; never bridge a pause or missing endpoint power.
+  const powerEndpoints=safe(a[3],0,5000)!==null&&safe(b[3],0,5000)!==null;
+  const npInterpolated=dt>1&&dt<=NP_MAX_GAP;
+  const npSparse=unknown||paused>1e-7||dt>NP_MAX_GAP||!powerEndpoints||dt>2&&!(bothMoving||slowPedalling);
+  intervals.push({t0:a[0],t1:b[0],start,end:moveDistance,rawMeters:meters,state:unknown?"uncertain":paused>1e-7||unresolved>0?"mixed":estimated?"estimated":"moving",moving,live,paused,stationary:0,uncertainty:unresolved,estimated:estimated||unknown,unknown,p:a[3],c:a[4],h:a[5],gain,valid:!unknown&&paused<=1e-7&&dt<=MAX_GAP,npSparse,npInterpolated,breakBefore:breakBefore||paused>1e-7||unknown});
   breakBefore=unknown||paused>1e-7;
  }
  if(negativeDistance||moveDistance<=0)return null;
@@ -211,6 +215,7 @@ function analyzeStream(stream,km){
     target.uncertainty=(target.uncertainty||0)+q.uncertainty*ratio;
     target.estimated=target.estimated||q.estimated;
     target.npSparse=target.npSparse||q.npSparse;
+    target.npInterpolated=target.npInterpolated||q.npInterpolated;
     addPiece(target,q.moving*ratio,q.p,q.c,q.h,finite(q.gain)?q.gain*ratio:null,q.breakBefore&&j===1||target.pieces.length===0,q.valid);
    }
   }
@@ -256,7 +261,7 @@ function analyzeStream(stream,km){
   const computed=finite(r.moving),estimated=isApproximate(movingQuality);
   const coverage={power:cover(b.powerTime),cadence:cover(b.cadenceKnown),heartRate:cover(b.hrTime)};
   const sensorQuality=(value,c,why)=>movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):metricQuality(value,c,computed,estimated,why);
-  const npQuality=movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):!computed?quality("unavailable","moving_metrics_unavailable"):finite(r.np)?(estimated?quality("estimated","estimated_moving_time"):quality("verified","recorded_power_samples")):!reliableTimer?quality("unavailable","timer_evidence_insufficient"):b.seconds<600?quality("unavailable","np_duration_under_600s"):b.npSparse||b.badPower||coverage.power<.99?quality(coverage.power>0?"partial":"unavailable","np_power_sampling_insufficient"):quality("unavailable","np_continuous_window_insufficient");
+  const npQuality=movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):!computed?quality("unavailable","moving_metrics_unavailable"):finite(r.np)?quality(estimated||b.npInterpolated?"estimated":"verified",...(estimated?["estimated_moving_time"]:[]),...(b.npInterpolated?["bounded_power_reconstruction"]:["recorded_power_samples"]),...(b.seconds<NP_SHORT?["np_short_duration"]:[])):!reliableTimer?quality("unavailable","timer_evidence_insufficient"):b.seconds<NP_WINDOW-1e-8?quality("unavailable","np_duration_under_30s"):b.npSparse||b.badPower||coverage.power<.99?quality(coverage.power>0?"partial":"unavailable","np_power_sampling_insufficient"):quality("unavailable","np_continuous_window_insufficient");
   r.quality={movingTime:movingQuality,movingSpeed:movingQuality,elapsedTime:elapsedQuality,timerTime:timerQuality,power:sensorQuality(r.power,coverage.power,"power_coverage_insufficient"),np:npQuality,cadence:sensorQuality(r.cadence,coverage.cadence,"cadence_coverage_insufficient"),heartRate:sensorQuality(r.hr,coverage.heartRate,"heart_rate_coverage_insufficient"),gain:movingQuality.status==="conflicting"?quality("conflicting",...movingQuality.reasons):finite(r.gain)?quality("estimated","smoothed_elevation"):quality("unavailable","elevation_evidence_insufficient")};
   r.coverage=coverage;
  }
@@ -293,10 +298,12 @@ function qualityNote(data){
 }
 function npNote(data){
  if(data?.source!=="FIT")return "";
- const labels={np_duration_under_600s:"移动时间不足10分钟",np_power_sampling_insufficient:"功率采样不足或不连续",np_continuous_window_insufficient:"连续功率窗口不足",timer_evidence_insufficient:"计时依据不足",moving_metrics_unavailable:"移动数据不足",partition_conservation_failed:"分段数据冲突",session_distance_mismatch:"距离数据冲突",timer_metadata_mismatch:"计时数据冲突"};
+ const labels={np_duration_under_30s:"移动时间不足30秒",np_power_sampling_insufficient:"功率采样不足或不连续",np_continuous_window_insufficient:"连续功率窗口不足",timer_evidence_insufficient:"计时依据不足",moving_metrics_unavailable:"移动数据不足",partition_conservation_failed:"分段数据冲突",session_distance_mismatch:"距离数据冲突",timer_metadata_mismatch:"计时数据冲突"};
  const groups=new Map();
  for(const r of data.rows||[]){if(finite(r.np))continue;const reason=(r.quality?.np?.reasons||[]).map(k=>labels[k]).find(Boolean)||"数据不足";const list=groups.get(reason)||[];list.push(labelKm(r.start)+"–"+labelKm(r.end));groups.set(reason,list)}
- return groups.size?" NP 未显示："+[...groups].map(([reason,segments])=>segments.join("、")+" km（"+reason+"）").join("；")+"。":"";
+ const short=data.rows.some(r=>finite(r.np)&&r.quality?.np?.reasons.includes("np_short_duration"));
+ const reconstructed=data.rows.some(r=>finite(r.np)&&r.quality?.np?.reasons.includes("bounded_power_reconstruction"));
+ return (short?" 不足10分钟的NP仅供参考。":"")+(reconstructed?" 部分NP使用短间隔功率估算。":"")+(groups.size?" NP 未显示："+[...groups].map(([reason,segments])=>segments.join("、")+" km（"+reason+"）").join("；")+"。":"");
 }
 function renderSplits(a,viewMode=mode){
  const data=a.cyclingRaw?displayAnalysis(a.cyclingRaw,selectedKm):legacy(a,selectedKm);
@@ -305,7 +312,7 @@ function renderSplits(a,viewMode=mode){
  if(!data?.rows.length)return header+`<div class="card p18"><p class="helper">尚无可用分段数据。</p>${refresh}</div></section>`;
  const training=viewMode==="training",heads=training?["路段 km","均功率 W","NP W","踏频 rpm","心率 bpm","爬升 m"]:(data.source==="FIT"?["路段 km","移动时间","均速 km/h"]:["路段 km","历史用时","历史均速 km/h"]);
  const rows=data.rows.map(r=>[`${labelKm(r.start)}–${labelKm(r.end)}`,...(training?[r.power,r.np,r.cadence,r.hr,r.gain].map(value=>fmt(value)):[timeLabel(r.seconds),fmt(r.speed,1)])]);
- return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 需至少10分钟移动时间及充分的连续功率采样。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}${training?npNote(data):""}</p>${refresh}</div></section>`;
+ return header+`<div class="card p18" style="margin-top:12px;overflow-x:auto;padding-inline:12px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${heads.map(x=>`<th scope="col" style="font-weight:500;padding:10px 3px;text-align:right">${x}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr style="border-top:1px solid rgba(143,107,97,.16)">${row.map((x,i)=>`<td style="padding:13px 3px;text-align:right;${i===0||i===2&&!training?"font-weight:650;":""}">${x}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="helper" style="margin-top:10px">时间：${data.basis}。${data.partial?"历史数据不完整，仅显示已有分段。":""}${qualityNote(data)}${data.source==="FIT"?(training?" 功率含滑行零值，踏频仅计踩踏；NP 需连续30秒有效功率窗口。爬升为估算。":" 停留时间仅在运动概览统计。"):" 旧记录仅展示历史计算值，不等同移动均速。"}${training?npNote(data):""}</p>${refresh}</div></section>`;
 }
 function gradeSeries(raw){
  const points=[];
@@ -329,8 +336,9 @@ function gradeChart(a){
 function summaryFields(a){
  const data=displayAnalysis(a.cyclingRaw,5),r=data?.overall;
  const displayMetric=(key,value,format)=>!finite(value)?"—":format(value);
- const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",displayMetric("movingSpeed",r?.speed,v=>fmt(v,1)+" km/h")],["移动时间",displayMetric("movingTime",r?.seconds,timeLabel)],[r?.quality?.elapsedTime?.status==="conflicting"?"记录跨度（设备总耗时冲突）":finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],[r?.quality?.timerTime?.status==="conflicting"?"设备计时（冲突）":finite(r?.timer??a.cyclingRaw?.timer)?"计时时间":"历史记录时长",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",displayMetric("power",r?.power,v=>fmt(v)+" W")],["标准化功率",displayMetric("np",r?.np,v=>fmt(v)+" W")],["平均踏频",displayMetric("cadence",r?.cadence,v=>fmt(v)+" rpm")],["平均心率",displayMetric("heartRate",r?.hr,v=>fmt(v)+" bpm")],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
- if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);if(!finite(r?.np)&&finite(a.cyclingRaw?.np))fields.push(["设备 NP（原始）",fmt(a.cyclingRaw.np)+" W"]);
+ const deviceNP=safe(a.cyclingRaw?.np,0,5000);
+ const fields=[["距离",finite(r?.end)?r.end.toFixed(2)+" km":finite(a.distance)?a.distance.toFixed(2)+" km":"—"],["移动均速",displayMetric("movingSpeed",r?.speed,v=>fmt(v,1)+" km/h")],["移动时间",displayMetric("movingTime",r?.seconds,timeLabel)],[r?.quality?.elapsedTime?.status==="conflicting"?"记录跨度（设备总耗时冲突）":finite(a.cyclingRaw?.elapsed)?"总耗时":"记录跨度（估算）",timeLabel(r?.elapsed)],["停留时间",timeLabel(r?.stopped)],[r?.quality?.timerTime?.status==="conflicting"?"设备计时（冲突）":finite(r?.timer??a.cyclingRaw?.timer)?"计时时间":"历史记录时长",timeLabel(r?.timer??a.cyclingRaw?.timer??(finite(a.minutes)?a.minutes*60:null))],["平均功率",displayMetric("power",r?.power,v=>fmt(v)+" W")],[deviceNP!==null?"标准化功率（设备）":"标准化功率（计算）",displayMetric("np",deviceNP??r?.np,v=>fmt(v)+" W")],["平均踏频",displayMetric("cadence",r?.cadence,v=>fmt(v)+" rpm")],["平均心率",displayMetric("heartRate",r?.hr,v=>fmt(v)+" bpm")],["累计爬升",finite(a.gain)?fmt(a.gain)+" m":"—"],["来源",a.source||"—"]];
+ if(!finite(r?.speed)&&finite(a.speed))fields.push(["设备均速（原始）",fmt(a.speed,1)+" km/h"]);if(!finite(r?.power)&&finite(a.cyclingRaw?.power??a.power))fields.push(["设备平均功率（原始）",fmt(a.cyclingRaw?.power??a.power)+" W"]);
  return fields;
 }
 function replacePanel(){const a=state.manual.find(x=>x.id===state.activityID),panel=document.getElementById("cycling-splits");if(a?.type==="cycle"&&panel)panel.outerHTML=renderSplits(a)}

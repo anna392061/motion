@@ -1,0 +1,11 @@
+# C02-B1 — Bounded chart reuse and lower sampling allocation
+
+Baseline RC12: b23778521fcecde530bfbcb7d8e4c1e2cb4497bf. RC13 changes only chart preparation/display caching, not metric rules, FIT or persistent storage.
+
+- Replace full-length indexed pair array + copy in peak-preserving sampler with equivalent direct indices. Bucket boundaries, ties, first/last, run boundary retention, global extrema and output budget unchanged.
+- Cache at most ten compact sensor series (5 channels × 2 axes, 380 points each) and one grade series (600 windows) for the current viewed activity. No extra full-resolution chart cache. Reuse existing stream signature (raw object, sample/event references and lengths, timer/elapsed/distance) and clear lifecycle. Assumes immutable sample/event array replacement, as existing stream does; in-place same-length edits are not supported. Legacy charts remain uncached. Public chart/grade data APIs still return fresh results.
+- 867 exact equivalence assertions against RC12 in isolated V8, across 24 synthetic fixtures (29 to 43,201 interval lengths, clean, stationary, fragmented missing power, intermittent missing sensor values), all five channels, both axes, grade, four split lengths, cache reuse and invalidation. Synthetic only; no private FIT uploaded.
+- Same-isolate Date.now benchmark, 3 warmups and 15 observations, 43,201 synthetic samples, both axes prewarmed for repeated switch. Cold core detail median 698 -> 654 ms; repeated pair of five-chart renders 578 -> 1 ms. These are coarse constrained-isolate wall times, not comparable to prior Node/Chromium measurements; no actual layout, device or end-to-end timing. Warm benefit depends on prior render; first visit to a new axis still scans data. Cold detail remains a concern. Not a pass of the C02 release performance gate.
+- Re-run cycling-analytics.test.cjs, diagnostics.test.cjs, activity-storage.test.cjs and performance-benchmark.cjs. Device diagnostic report not yet provided. Do not migrate archive storage until real startup evidence and review. Next C02-B2: profile first-open compute and consider yielding/off-main-thread design only if needed; C02-C remains pending.
+
+No new dependency, no data migration, no new user-facing controls.

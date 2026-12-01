@@ -1,7 +1,7 @@
-/* MOTION. v1.4.12-rc.12 — scoped, allowlisted app-shell cache. */
+/* MOTION. v1.4.12-rc.13 — scoped, allowlisted app-shell cache. */
 const PREFIX='motion-shell:'+self.registration.scope+':';
-const CACHE=PREFIX+'v1-4-12-rc12';
-const FILES=['./','./index.html','./styles.css','./theme.css','./v14.css?v=1440','./v141.css','./pace-format.js?v=1440','./v14.js?v=1412rc12','./v141.js?v=1412rc12','./diagnostics.js?v=1412rc12','./runtime.js?v=1412rc12','./app.js?v=1412rc12','./strength-core.js?v=20261123-leftcheck-v2','./strength-core.css?v=20261123-leftcheck-v2','./performance.css?v=1460','./performance.js?v=1412rc12','./cycling-analytics.js?v=1412rc12','./peach-glow.css?v=20261111','./peach-glow-glass.css?v=20261123-sports2','./sport-icons/run.png','./sport-icons/cycle.png','./sport-icons/strength.png','./sport-icons/tennis.png','./manifest.webmanifest','./icon.svg','./apple-touch-icon.png'];
+const CACHE=PREFIX+'v1-4-12-rc13';
+const FILES=['./','./index.html','./styles.css','./theme.css','./v14.css?v=1440','./v141.css','./pace-format.js?v=1440','./v14.js?v=1412rc13','./v141.js?v=1412rc13','./diagnostics.js?v=1412rc13','./runtime.js?v=1412rc13','./app.js?v=1412rc13','./strength-core.js?v=20261123-leftcheck-v2','./strength-core.css?v=20261123-leftcheck-v2','./performance.css?v=1460','./performance.js?v=1412rc13','./cycling-analytics.js?v=1412rc13','./peach-glow.css?v=20261111','./peach-glow-glass.css?v=20261123-sports2','./sport-icons/run.png','./sport-icons/cycle.png','./sport-icons/strength.png','./sport-icons/tennis.png','./manifest.webmanifest','./icon.svg','./apple-touch-icon.png'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(FILES)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith(PREFIX)&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 // Installed shell assets are served locally; navigation checks the network

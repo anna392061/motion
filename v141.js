@@ -257,11 +257,19 @@ importSelectedActivities=async function(){
 // Backup compatible with V1.0–V1.4: existing format and source IDs retained.
 // Restore reconciles link metadata on equal IDs rather than silently dropping
 // the relationships when restoring into an already populated installation.
-exportData=function(){
-  if(activityStorageStatus!=='ready'&&!confirm('存储异常：当前页面可能不完整或包含未保存的修改。是否导出仅供恢复的副本？'))return;
-  downloadJSON({format:'motion-backup-v1',recoveryOnly:activityStorageStatus!=='ready',appVersion:'1.4.12-rc.14',exportedAt:new Date().toISOString(),activities:state.manual,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
-    'MOTION-backup-'+dateKey(new Date())+'.json');
-  toast('完整备份已下载（包含力量训练关联）');
+exportData=async function(){
+  let activities,recoveryOnly=activityStorageStatus!=='ready';
+  if(!recoveryOnly){
+    try{activities=await readFullActivities()}catch(e){failActivityStorage(e);recoveryOnly=true}
+    if(activityStorageStatus!=='ready')recoveryOnly=true;
+  }
+  if(recoveryOnly){
+    if(!confirm('存储异常：当前页面可能不完整或包含未保存的修改。是否导出仅供恢复的副本？'))return;
+    activities=state.manual;
+  }
+  downloadJSON({format:'motion-backup-v1',recoveryOnly,appVersion:'1.4.12-rc.15',exportedAt:new Date().toISOString(),activities,gear:gearList,plan:state.plan,favorites:state.favorites,wishlist:state.wishlist,notes:state.notes,strengthTemplates:(window.MOTIONStrength?.getTemplates?.()||[]),customExercises:(window.MOTIONStrength?.getCustomExercises?.()||[])},
+    (recoveryOnly?'MOTION-recovery-':'MOTION-backup-')+dateKey(new Date())+'.json');
+  toast(recoveryOnly?'仅供恢复的副本已生成（可能不完整）':'完整备份已生成（包含力量训练关联）');
 };
 importBackup=async function(){
   const input=document.createElement('input');input.type='file';input.accept='.json,application/json';
@@ -315,5 +323,5 @@ importBackup=async function(){
 
 const settingsOverlayBefore141=settingsOverlay;
 settingsOverlay=function(){
-  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC14')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`+(window.MOTIONDiagnostics?.panel()||'');
+  return settingsOverlayBefore141().replace('SOURCES & PRIVACY · V1.4','SOURCES & PRIVACY · V1.4.12 RC15')+`<div class="card p18 section"><div class="micro">STRENGTH LINKING · V1.4.1</div><p class="helper">已有的 Apple Watch 力量训练与手动动作日志可在运动详情中关联。关联后只统计一次；原始数据仍保留，JSON 备份包含关联关系。</p></div>`+(window.MOTIONDiagnostics?.panel()||'');
 };

@@ -9,17 +9,18 @@ async function runStorageTests(block,body){
  function fixture({legacy='[{"id":"recovery"}]',initial=[{id:"a",type:"cycle",date:"2026-01-01",minutes:20}],failRead=false}={}){
   let disk=new Map(initial.map(x=>[x.id,copy(x)])),failNext=false,alerts=0,writes=0,exported=null;
   const db={transaction(name,mode){
-   const pending=new Map([...disk].map(([k,v])=>[k,copy(v)]));let aborted=false;
+   const pending=new Map([...disk].map(([k,v])=>[k,copy(v)]));let aborted=false;const requests=[];
    const tx={error:null,abort(){aborted=true;this.onabort?.()},objectStore(){return {
     getAll(){return {result:[...pending.values()].map(copy)}},
+    get(id){const req={};requests.push(()=>{req.result=pending.has(id)?copy(pending.get(id)):undefined;req.onsuccess?.()});return req},
     put(x){pending.set(x.id,copy(x))},delete(id){pending.delete(id)},clear(){pending.clear()}
    }}};
-   Promise.resolve().then(()=>{if(aborted)return;if(failNext||(mode==="readonly"&&failRead)){failNext=false;tx.error=Error("simulated failure");tx.onabort?.();return}
+   Promise.resolve().then(()=>{while(requests.length&&!aborted)requests.shift()();if(aborted)return;if(failNext||(mode==="readonly"&&failRead)){failNext=false;tx.error=Error("simulated failure");tx.onabort?.();return}
     if(mode==="readwrite"){disk=pending;writes++}tx.oncomplete?.()});
    return tx;
   }};
   const state={manual:[]};
-  const api=new Function("openDB","localStorage","console","alert","downloadJSON","state",block+body+"\nreturn {listSavedActivities,storeActivity,removeSavedActivity,clearActivities,writeActivityBatch,activityStorageLabel,legacyRecoveryNotice,exportLegacyActivityRecovery,addActivity};")(
+  const api=new Function("openDB","localStorage","console","alert","downloadJSON","state",block+body+"\nreturn {listSavedActivities,readFullActivities,readFullActivity,patchActivityBatch,patchVisibleActivities,storeActivity,removeSavedActivity,clearActivities,writeActivityBatch,activityStorageLabel,legacyRecoveryNotice,exportLegacyActivityRecovery,addActivity};")(
    async()=>db,{getItem:()=>legacy,setItem(){throw Error("fallback write forbidden")},removeItem(){throw Error("fallback removal forbidden")}},
    {error(){}},()=>alerts++,(data,name)=>{exported={data,name}},state);
   return {api,state,fail:()=>failNext=true,read:()=>[...disk.values()],alerts:()=>alerts,writes:()=>writes,exported:()=>exported};
@@ -55,6 +56,29 @@ async function runStorageTests(block,body){
  test(await rejects(()=>h.api.addActivity({id:"duplicate",type:"cycle",date:"2026-01-01",minutes:20,hr:120}))&&h.state.manual[0].hr===undefined,"failed duplicate patch not applied");
  const j=fixture();await j.api.listSavedActivities();await j.api.clearActivities();
  test(j.read().length===0&&j.api.legacyRecoveryNotice().length>0,"clear primary retains legacy recovery");
+ // C02-C1a: canonical reads, atomic explicit patches, stale-field rejection.
+ const raw={id:"raw",type:"run",date:"2026-01-01",minutes:20,shoeId:"old",cyclingRaw:{samples:[[0,0,1,20]],fitBase64:"synthetic"},futureUnknown:{flag:true}};
+ const k=fixture({initial:[raw,{id:"second",type:"run",shoeId:"old"}]});k.state.manual=await k.api.listSavedActivities();
+ test((await k.api.readFullActivity("raw")).cyclingRaw.fitBase64==="synthetic"&&await k.api.readFullActivity("missing")===null,"full by-id read and missing sentinel");
+ const full=await k.api.readFullActivities();full[0].cyclingRaw.samples[0][3]=999;
+ test(k.read()[0].cyclingRaw.samples[0][3]===20,"detached full read");
+ // Simulate committed changes by another writer after hydration.
+ await k.api.storeActivity({...raw,futureUnknown:{flag:true,newField:5},cyclingRaw:{...raw.cyclingRaw,fitBase64:"new-original"}});
+ const op={id:"raw",set:{shoeId:"new"},remove:[],expect:{type:"run",shoeId:"old"}};
+ await k.api.patchVisibleActivities([op]);
+ test(k.read()[0].shoeId==="new"&&k.state.manual[0].shoeId==="new","patch publishes after commit");
+ test(k.read()[0].cyclingRaw.fitBase64==="new-original"&&k.read()[0].futureUnknown.newField===5,"current canonical detail and unknown fields retained");
+ test(await rejects(()=>k.api.patchVisibleActivities([op]))&&k.api.activityStorageLabel()==="IndexedDB","stale scalar rejected without blocking storage");
+ test(await rejects(()=>k.api.patchActivityBatch([{id:"missing",set:{shoeId:"new"},remove:[],expect:{shoeId:undefined}}]))&&!k.read().some(x=>x.id==="missing"),"missing row not recreated");
+ test(await rejects(()=>k.api.patchActivityBatch([{id:"raw",set:{cyclingRaw:null},remove:[],expect:{cyclingRaw:undefined}}])),"raw data replacement forbidden");
+ test(await rejects(()=>k.api.patchActivityBatch([{id:"raw",set:{shoeId:null},remove:[],expect:{}}])),"expected old value required");
+ const before=JSON.stringify(k.read());
+ const batch=[{id:"raw",set:{},remove:["shoeId"],expect:{shoeId:"new"}},{id:"second",set:{},remove:["shoeId"],expect:{shoeId:"wrong"}}];
+ test(await rejects(()=>k.api.patchVisibleActivities(batch))&&JSON.stringify(k.read())===before&&k.state.manual[0].shoeId==="new","second patch conflict rolls back entire batch");
+ batch[1].expect.shoeId="old";await k.api.patchVisibleActivities(batch);
+ test(k.read().every(x=>!("shoeId" in x))&&k.state.manual.every(x=>!("shoeId" in x)),"explicit field removal committed");
+ k.fail();test(await rejects(()=>k.api.patchVisibleActivities([{id:"raw",set:{shoeId:"bad"},remove:[],expect:{shoeId:undefined}}]))&&!k.state.manual[0].shoeId&&k.api.activityStorageLabel().includes("只读"),"I/O abort blocks writes and preserves visible state");
+ const failBackup=fixture({failRead:true});test(await rejects(()=>failBackup.api.readFullActivities()),"full read failure throws instead of empty backup");
  return count;
 }
 runStorageTests(block,body).then(count=>console.log(count+' storage assertions passed')).catch(e=>{console.error(e);process.exitCode=1});

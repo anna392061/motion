@@ -431,5 +431,22 @@ const count=(function runTests(api){
  const before=JSON.stringify(raw);api.gradeChart(a);api.metricChart(a,"power","P","W","#888","elapsed");test(JSON.stringify(raw)===before,"display cache read-only");
  api.clearActivityStream();
  }
+ // C02-B2: direct moving projection and on-demand grade medians.
+ {
+ const raw={samples:Array.from({length:1201},(_,i)=>[i,(i<=400?i:i<=450?400:i-50)*10,i>400&&i<450?0:10,i===123?386:i===230?null:100,80,120,i<425?20+i*.5:45+(i-450)*.5]),timer:1150,elapsed:1200,events:[{t:0,action:"start"},{t:400,action:"stop"},{t:450,action:"start"},{t:1200,action:"stop"}]};
+ const a={type:"cycle",cyclingRaw:raw};
+ const moving=api.metricChartSeries(a,"power","moving"),elapsed=api.metricChartSeries(a,"power","elapsed");
+ test(moving.xMax===1150&&elapsed.xMax===1200,"direct projection shared durations");
+ test(moving.max===386&&elapsed.max===386,"direct projection preserves peak");
+ test(moving.runCount>=3&&moving.points.some(p=>p[0]===229)&&moving.points.some(p=>p[0]===231),"direct projection sensor boundary");
+ const grade=api.gradeData(raw);
+ test(grade.points.length===115&&grade.points.every(p=>near(p[1],5)),"on-demand medians preserve slope across pause offset");
+ test(grade.points[39][2]!==grade.points[40][2],"grade runs remain separate");
+ const reversed={...raw,samples:[...raw.samples].reverse()};
+ test(JSON.stringify(api.metricChartSeries({cyclingRaw:reversed},"power","moving"))===JSON.stringify(moving),"unordered samples yield same chart");
+ const short={samples:[[0,0,10,100,80,120,1],[10,100,10,100,80,120,6]],timer:10,events:[{t:0,action:"start"},{t:10,action:"stop"}]};
+ test(api.gradeSeries(short).every(p=>p[1]===null),"spatial gap remains unavailable");
+ api.clearActivityStream();
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

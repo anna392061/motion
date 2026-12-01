@@ -1,4 +1,4 @@
-/* MOTION. opt-in, local-only timing diagnostics — RC13 */
+/* MOTION. opt-in, local-only timing diagnostics — RC14 */
 (function(){
 "use strict";
 function createDiagnostics(env){
@@ -44,7 +44,7 @@ function createDiagnostics(env){
   }
  }
  function report(){
-  return {format:"motion-performance-v1",appVersion:"1.4.12-rc.13",enabled,limits:{events:LIMIT},dropped,longTaskSupported:!!env.Observer?.supportedEntryTypes?.includes("longtask"),events:events.map(e=>({...e}))};
+  return {format:"motion-performance-v1",appVersion:"1.4.12-rc.14",enabled,limits:{events:LIMIT},dropped,longTaskSupported:!!env.Observer?.supportedEntryTypes?.includes("longtask"),events:events.map(e=>({...e}))};
  }
  observe();
  return {begin,end,startupReady,setEnabled,clear,report,isEnabled:()=>enabled};

@@ -83,7 +83,14 @@ async function storeActivity(item){await writeActivityBatch({put:[item]})}
 async function removeSavedActivity(id){await writeActivityBatch({remove:[id]})}
 async function clearActivities(){await writeActivityBatch({clear:true})}
 async function hydrate(){
- state.manual=await listSavedActivities();render();
+ const diagnostic=typeof window!=="undefined"?window.MOTIONDiagnostics:null;
+ const read=diagnostic?.begin("archive-read");
+ state.manual=await listSavedActivities();
+ diagnostic?.end(read,state.manual.length);
+ const firstRender=diagnostic?.begin("first-render");
+ render();
+ diagnostic?.end(firstRender);
+ if(activityStorageStatus==="ready")diagnostic?.startupReady();
  if('serviceWorker' in navigator && window.location.protocol==='https:'){void navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(e=>console.warn('Service worker:',e))}
 }
 function getStart(a){return new Date(a.start || a.date+'T12:00:00').getTime()}

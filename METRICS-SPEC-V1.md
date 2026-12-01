@@ -1,5 +1,5 @@
 # MOTION. Metrics Specification V1.0 — working baseline
-Status: Personal RC8 B04 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
+Status: Personal RC9 B05 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
 
 ## Metric contracts
 | Metric | Source and policy |
@@ -49,3 +49,7 @@ Real benchmark pending: compare same original FIT against Garmin session NP, Str
 ## B04 chart sampling
 - Cycling speed, power, cadence, heart rate and elevation charts read complete stored FIT sample columns when available, rather than previously decimated imported display series. Keep first/last and each index bucket's min/max in chronological order; <=380 points per metric, bounded output and linear pass for ordered input. Range uses full valid observed series, converted only for display. No synthetic points; valid zero power/speed/cadence retained.
 - Legacy charts without raw samples use existing historical series, explicitly labelled historical sampling range; lost extrema cannot be recovered without original samples. No schema change or reimport. Running charts and metrics untouched. Chart time axis remains elapsed-record timestamps; discontinuity handling and moving axis deferred to B05/B06. Tests cover narrow peaks, dips, all five channels, 12h bounded output, source immutability and legacy fallback. Reference FIT screenshot reported 386 W maximum vs 340 W historical chart; synthetic test verifies exact preservation, actual browser validation pending.
+
+## B05 chart discontinuities
+- Assign run identifiers before chart sampling. Break at FIT timer state changes, missing or invalid values in the specific sensor channel, or raw timestamp gaps above 10 seconds. Preserve actual recorded zeros and observed paused samples in separate timer-state runs. No interpolation across missing observations; one sensor dropout does not erase other channels. The 10-second threshold is a provisional chart policy, not proof of a sensor dropout. Legacy series use max(10 seconds, three times median positive timestamp step), with historical limitations disclosed.
+- Retain elapsed-record timestamp axis and full observed min/max. Keep run endpoints and global extrema within the 380-point budget where possible; highly fragmented records can omit runs, explicitly disclosed. SVG starts a new subpath for each run and uses dots for isolated observations. No changes to metric calculations, database or original FIT. Moving-time axis and grade visualization remain B06/B07 work.

@@ -290,5 +290,29 @@ const count=(function runTests(api){
  const before=JSON.stringify(activity);api.summaryFields(activity);test(before===JSON.stringify(activity),"source selection does not mutate historical record");
  test(api.summaryFields({type:"cycle",cyclingRaw:{...raw,power:74}}).filter(x=>x[0].includes("平均功率")).length===1,"one average power field");
  }
+ // B04: narrow extrema, all sensor channels, bounded output, immutable source.
+ {
+ const points=Array.from({length:4604},(_,i)=>[i,i===137?386:i===311?-7:75]);
+ const snapshot=JSON.stringify(points),sampled=api.extremaSeries(points);
+ test(sampled.length<=380&&sampled[0][0]===0&&sampled.at(-1)[0]===4603,"chart budget and endpoints");
+ test(sampled.some(p=>p[0]===137&&p[1]===386)&&sampled.some(p=>p[0]===311&&p[1]===-7),"isolated maximum and minimum retained");
+ test(sampled.every((p,i)=>i===0||p[0]>=sampled[i-1][0]),"chronological extrema ordering");
+ test(JSON.stringify(points)===snapshot,"sampling does not mutate observations");
+ sampled[0][1]=999;test(points[0][1]===75,"sampling output independent");
+ test(JSON.stringify(api.extremaSeries([[2,3],[0,0],[1,2],[3,null]]))===JSON.stringify([[0,0],[1,2],[2,3]]),"invalid data removed and unordered records sorted");
+ const full={samples:Array.from({length:4604},(_,i)=>[i,i*7,i===137?10.0028:i===311?0:7,i===137?386:i===311?0:75,i===137?101:82,i===137?170:120,i===137?95:i===311?-5:20])};
+ const activity={cyclingRaw:full,powerSeries:[[0,75],[1,340]],cadenceSeries:[[0,82],[1,100]],altitudeSeries:[[0,20],[1,50]],speedSeries:[[0,7],[1,9]],hrSeries:[[0,120],[1,150]]};
+ for(const [key,max,min] of [["power",386,0],["speed",36.01008,0],["cadence",101,82],["heartRate",170,120],["elevation",95,-5]]){
+  const d=api.metricChartSeries(activity,key);
+  test(d.source==="raw"&&near(d.max,max)&&near(d.min,min)&&d.count===4604,"full raw range "+key);
+  test(d.points.length<=380&&d.points.some(p=>near(p[1],max))&&d.points.some(p=>near(p[1],min)),"preserved chart extrema "+key);
+ }
+ const legacy=api.metricChartSeries({powerSeries:[[0,50],[1,340]]},"power");
+ test(legacy.source==="legacy"&&legacy.max===340,"legacy range remains explicitly legacy");
+ test(api.metricChartSeries({cyclingRaw:{samples:[[0,0,0,null],[1,10,10,null]]},powerSeries:[[0,1],[1,2]]},"power").points.length===0,"missing raw channel not filled from historical series");
+ const veryLong=api.extremaSeries(Array.from({length:43201},(_,i)=>[i,i===10007?1000:1]));
+ test(veryLong.length<=380&&veryLong.some(p=>p[1]===1000),"12-hour chart bounded and peak preserved");
+ test(api.extremaSeries(Array.from({length:500},(_,i)=>[i,i%3]),20).length<=20,"custom budget respected");
+ }
  return count;
 })(api);console.log(count+' cycling assertions passed');

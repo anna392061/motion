@@ -59,17 +59,84 @@ function failActivityStorage(e){
 async function activityTransaction(mode,work){
  const db=await openDB();
  return new Promise((resolve,reject)=>{
-  const tx=db.transaction('activities',mode);let result;
-  tx.oncomplete=()=>resolve(result?.result);
-  tx.onerror=()=>reject(tx.error||Error('运动数据事务失败'));
-  tx.onabort=()=>reject(tx.error||Error('运动数据事务已取消'));
-  try{result=work(tx.objectStore('activities'))}catch(e){try{tx.abort()}catch{}reject(e)}
+  const tx=db.transaction('activities',mode);let result,failure;
+  tx.oncomplete=()=>failure?reject(failure):resolve(result?.result);
+  tx.onerror=()=>reject(failure||tx.error||Error('运动数据事务失败'));
+  tx.onabort=()=>reject(failure||tx.error||Error('运动数据事务已取消'));
+  const abortWith=e=>{failure=e;try{tx.abort()}catch{reject(e)}};
+  try{result=work(tx.objectStore('activities'),abortWith)}catch(e){abortWith(e)}
  });
+}
+// C02-C1a: repository boundaries over the existing version-1 full store.
+async function readFullActivities(){
+ const rows=await activityTransaction('readonly',store=>store.getAll());
+ if(!Array.isArray(rows))throw Error('完整运动档案读取失败');
+ return rows;
+}
+async function readFullActivity(id){
+ const row=await activityTransaction('readonly',store=>store.get(id));
+ return row??null;
 }
 async function listSavedActivities(){
  loadLegacyActivitySnapshot();
- try{const rows=await activityTransaction('readonly',store=>store.getAll());activityStorageStatus='ready';return rows||[]}
+ try{const rows=await readFullActivities();activityStorageStatus='ready';return rows}
  catch(e){failActivityStorage(e);return []}
+}
+const ACTIVITY_PATCH_FIELDS=new Set(['type','pace','speed','shoeId']);
+const ACTIVITY_EXPECT_FIELDS=new Set([...ACTIVITY_PATCH_FIELDS,'minutes','distance','linkedManualId','linkedWatchId']);
+function activityConflict(){const e=Error('运动记录已变化，请重新打开应用后再修改。');e.name='ActivityConflict';return e}
+const patchScalar=v=>v===null||typeof v==='string'||typeof v==='number'&&Number.isFinite(v);
+function validateActivityPatches(patches){
+ if(!Array.isArray(patches))throw Error('无效的运动修改');
+ const seen=new Set();
+ for(const op of patches){
+  if(!op||typeof op.id!=='string'||!op.id||seen.has(op.id))throw Error('无效或重复的运动标识');
+  seen.add(op.id);
+  if(!op.set||typeof op.set!=='object'||Array.isArray(op.set)||!Array.isArray(op.remove)||!op.expect||typeof op.expect!=='object'||Array.isArray(op.expect))throw Error('无效的运动修改参数');
+  const keys=Object.keys(op.set),expected=Object.keys(op.expect);
+  if(!keys.length&&!op.remove.length||keys.some(k=>!ACTIVITY_PATCH_FIELDS.has(k)||!patchScalar(op.set[k]))||op.remove.some(k=>k!=='shoeId'||keys.includes(k))||expected.some(k=>!ACTIVITY_EXPECT_FIELDS.has(k)||op.expect[k]!==undefined&&!patchScalar(op.expect[k])))throw Error('不支持的运动修改字段');
+  if([...keys,...op.remove].some(k=>!Object.prototype.hasOwnProperty.call(op.expect,k)))throw Error('修改缺少原值校验');
+ }
+}
+// Read current rows and apply only explicitly permitted scalar changes in
+// the same write transaction. Never recreate a deleted record.
+async function patchActivityBatch(patches){
+ if(activityStorageStatus!=='ready')throw Error('运动存储尚未就绪或处于只读保护，请重新打开应用检查');
+ validateActivityPatches(patches);
+ if(!patches.length)return [];
+ try{
+  return await activityTransaction('readwrite',(store,abortWith)=>{
+   const result={result:[]};
+   function next(i){
+    if(i>=patches.length)return;
+    const op=patches[i],req=store.get(op.id);
+    req.onsuccess=()=>{
+     try{
+      const row=req.result;
+      if(!row||Object.keys(op.expect).some(k=>!Object.is(row[k],op.expect[k])))throw activityConflict();
+      const updated={...row,...op.set};
+      for(const k of op.remove)delete updated[k];
+      store.put(updated);
+      result.result.push(updated);
+      next(i+1);
+     }catch(e){abortWith(e)}
+    };
+   }
+   next(0);return result;
+  });
+ }catch(e){if(e.name!=='ActivityConflict')failActivityStorage(e);throw e}
+}
+// Existing UI remains full-read. Publish only committed intended fields
+// without replacing live object identities used by older sync callers.
+async function patchVisibleActivities(patches){
+ const committed=await patchActivityBatch(patches);
+ for(let i=0;i<patches.length;i++){
+  const op=patches[i],row=committed[i],visible=state.manual.find(a=>a.id===op.id);
+  if(!visible)continue;
+  for(const k of Object.keys(op.set))visible[k]=row[k];
+  for(const k of op.remove)delete visible[k];
+ }
+ return committed;
 }
 async function writeActivityBatch({put=[],remove=[],clear=false}={}){
  if(activityStorageStatus!=='ready')throw Error('运动存储尚未就绪或处于只读保护，请重新打开应用检查');
@@ -106,7 +173,7 @@ async function addActivity(item){if(!item||!item.type||!item.date||!Number.isFin
  }if(item.routePoints?.length&&!old.route){patch.route=true;changed=true}if(changed){await storeActivity(patch);Object.assign(old,patch)}return 'duplicate'}
  await storeActivity(item);state.manual.push(item);return 'added';
 }
-async function updateActivitySport(){const a=state.manual.find(a=>a.id===state.activityID),field=document.getElementById('activity-type');if(!a||!field)return;const patch={...a,type:field.value};if(a.distance){const m=a.minutes/a.distance;patch.pace=Math.floor(m)+':'+String(Math.round((m%1)*60)).padStart(2,'0');patch.speed=Number((a.distance/(a.minutes/60)).toFixed(1))}await storeActivity(patch);Object.assign(a,patch);showOverlay();toast('已修改运动类型')}
+async function updateActivitySport(){const a=state.manual.find(a=>a.id===state.activityID),field=document.getElementById('activity-type');if(!a||!field)return;const set={type:field.value},expect={type:a.type,linkedManualId:a.linkedManualId,linkedWatchId:a.linkedWatchId};if(a.distance){const m=a.minutes/a.distance;set.pace=Math.floor(m)+':'+String(Math.round((m%1)*60)).padStart(2,'0');set.speed=Number((a.distance/(a.minutes/60)).toFixed(1));Object.assign(expect,{distance:a.distance,minutes:a.minutes,pace:a.pace,speed:a.speed})}try{await patchVisibleActivities([{id:a.id,set,remove:[],expect}])}catch(e){toast(e.message);return}if(state.overlay==='activity'&&state.activityID===a.id)showOverlay();toast('已修改运动类型')}
 async function deleteSelectedActivity(){const a=state.manual.find(a=>a.id===state.activityID);if(!a||!confirm('删除「'+a.title+'」这条运动记录？'))return;await removeSavedActivity(a.id);state.manual=state.manual.filter(x=>x.id!==a.id);closeOverlay();toast('记录已删除')}
 function saveConfig(){
  const urlEl=document.querySelector('#worker-url'),tokEl=document.querySelector('#worker-token');

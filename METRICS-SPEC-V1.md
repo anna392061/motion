@@ -1,5 +1,5 @@
 # MOTION. Metrics Specification V1.0 — working baseline
-Status: Personal RC7 B03 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
+Status: Personal RC8 B04 candidate; synthetic regression and independent real FIT window benchmark. Applies to current Web App. Portable semantics and fixtures, not a commitment to a commercial implementation or a claim of Garmin/Strava equivalence.
 
 ## Metric contracts
 | Metric | Source and policy |
@@ -45,3 +45,7 @@ Real benchmark pending: compare same original FIT against Garmin session NP, Str
 - Session distance, elapsed, timer, average power, cadence, HR, NP, ascent and calories prefer validated FIT session values where available. Keep raw distance in metres, speed in m/s, time in seconds; convert only for display. Preserve valid zero, reject invalid sentinel values. Separate device timer/elapsed conflicts from derived moving metrics.
 - Moving speed, moving time, stop time and arbitrary distance splits remain independently derived. Device total distance can differ from effective split distance; never stretch splits to match. Do not label legacy average speed as device speed. A source note groups fields by device, derived or legacy.
 - Existing v2 records already contain original session distance, power, cadence and NP. New imports retain extra session fields (ascent, HR, calories, speed); older activity-level ascent/calories remain labelled historical unless source metadata is available. No automatic reimport or database schema change; no fabricated device provenance. Calculated ascent used if neither session nor historical ascent is available. Source selection is read-only.
+
+## B04 chart sampling
+- Cycling speed, power, cadence, heart rate and elevation charts read complete stored FIT sample columns when available, rather than previously decimated imported display series. Keep first/last and each index bucket's min/max in chronological order; <=380 points per metric, bounded output and linear pass for ordered input. Range uses full valid observed series, converted only for display. No synthetic points; valid zero power/speed/cadence retained.
+- Legacy charts without raw samples use existing historical series, explicitly labelled historical sampling range; lost extrema cannot be recovered without original samples. No schema change or reimport. Running charts and metrics untouched. Chart time axis remains elapsed-record timestamps; discontinuity handling and moving axis deferred to B05/B06. Tests cover narrow peaks, dips, all five channels, 12h bounded output, source immutability and legacy fallback. Reference FIT screenshot reported 386 W maximum vs 340 W historical chart; synthetic test verifies exact preservation, actual browser validation pending.

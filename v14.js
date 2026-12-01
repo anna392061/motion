@@ -55,8 +55,9 @@ const activityBeforeV14=activityOverlay;
 activityOverlay=function(){let html=activityBeforeV14();const a=state.manual.find(x=>x.id===state.activityID);if(!a)return html;let extras='';
 if(a.type==='run')extras+=shoePickerForActivity(a);
 if(a.type==='run'&&a.paceSeries?.length>1)extras+=motionPaceGraph(a.paceSeries);
-if(a.type==='cycle'){const speedPoints=window.MOTIONCycling?MOTIONCycling.speedChartSeries(a):a.speedSeries;if(speedPoints?.length>1)extras+=(window.MOTIONCycling?MOTIONCycling.rawChart:graphSVG)(speedPoints.map(p=>[p[0],p[1]*3.6]),'SPEED · 速度','km/h','#c57741');}
-if(a.cadenceSeries?.length>1&&(a.type==='run'||a.type==='cycle')){
+if(a.type==='cycle'){if(window.MOTIONCycling)extras+=MOTIONCycling.metricChart(a,'speed','SPEED · 速度','km/h','#c57741');else if(a.speedSeries?.length>1)extras+=graphSVG(a.speedSeries.map(p=>[p[0],p[1]*3.6]),'SPEED · 速度','km/h','#c57741');}
+if(a.type==='cycle'&&window.MOTIONCycling)extras+=MOTIONCycling.metricChart(a,'cadence','CYCLING CADENCE · 踏频','rpm','#a27f5f');
+if(a.cadenceSeries?.length>1&&(a.type==='run'||a.type==='cycle'&&!window.MOTIONCycling)){
   // FIT / Intervals cadence can be strides/min or steps/min; normalize for display.
   // Conversion is display-only; never modify stored cadenceSeries or backups.
   const isRunning=a.type==='run';
@@ -71,7 +72,7 @@ if(a.cadenceSeries?.length>1&&(a.type==='run'||a.type==='cycle')){
     isRunning?'RUNNING CADENCE · 步频':'CYCLING CADENCE · 踏频',
     isRunning?'步/分钟':'rpm','#a27f5f');
 }
-if(a.powerSeries?.length>1)extras+=(a.type==='cycle'&&window.MOTIONCycling?MOTIONCycling.rawChart:graphSVG)(a.powerSeries,'POWER · 功率','W','#a67b60');
+if(a.type==='cycle'&&window.MOTIONCycling)extras+=MOTIONCycling.metricChart(a,'power','POWER · 功率','W','#a67b60');else if(a.powerSeries?.length>1)extras+=graphSVG(a.powerSeries,'POWER · 功率','W','#a67b60');
 if(a.type==='cycle'&&window.MOTIONCycling)extras+=MOTIONCycling.gradeChart(a);
 if(a.type==='cycle'){const calories=window.MOTIONCycling?.summaryCalories(a)||{value:a.cal,source:"legacy"};if(Number.isFinite(calories.value))extras+=`<section class="card p18 section"><div class="micro">CALORIES · 热量</div><h2>${Math.round(calories.value)} kcal</h2><p class="helper">${calories.source==="device"?"设备记录":"历史记录"}</p></section>`;}
 if(a.type==='cycle'&&!window.MOTIONCycling&&Number.isFinite(a.power))extras+=`<section class="card p18 section"><div class="micro">AVERAGE POWER</div><h2>${a.power} W</h2></section>`;
